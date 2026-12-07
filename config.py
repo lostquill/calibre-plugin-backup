@@ -8,97 +8,116 @@ from calibre.gui2 import choose_dir, error_dialog
 from calibre.utils.config import JSONConfig
 from qt.core import QCheckBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
-from calibre_plugins.sauvegarder import logique
+from calibre_plugins.calibre_backup import logic
 
 # Stocké dans %APPDATA%\calibre\plugins\Sauvegarder.json
 prefs = JSONConfig('plugins/Sauvegarder')
-prefs.defaults['disque1'] = {'nom': 'Disque 1', 'dossier': '', 'garder': 0}
-prefs.defaults['disque2'] = {'actif': False, 'nom': 'Disque 2', 'dossier': '', 'garder': 2}
-prefs.defaults['verification_approfondie'] = False
+prefs.defaults['drive1'] = {'name': 'Disque 1', 'folder': '', 'keep': 0}
+prefs.defaults['drive2'] = {'enabled': False, 'name': 'Disque 2', 'folder': '', 'keep': 2}
+prefs.defaults['deep_verification'] = False
 
-NOMS_PAR_DEFAUT = ('Disque 1', 'Disque 2')
+DEFAULT_NAMES = ('Disque 1', 'Disque 2')
+
+# Clés des réglages enregistrés par les versions 1.1.0 et antérieures
+_OLD_KEYS = {'nom': 'name', 'dossier': 'folder', 'garder': 'keep', 'actif': 'enabled'}
 
 
-def disques_configures():
-    '''Liste des disques configurés : [{'nom', 'dossier', 'garder'}] (un ou deux).'''
+def _migrate_old_prefs():
+    '''Reprend une fois les réglages enregistrés avec les anciennes clés françaises.'''
+    for old, new in (('disque1', 'drive1'), ('disque2', 'drive2')):
+        if old in prefs:
+            if new not in prefs:
+                prefs[new] = {_OLD_KEYS.get(k, k): v for k, v in prefs[old].items()}
+            del prefs[old]
+    if 'verification_approfondie' in prefs:
+        if 'deep_verification' not in prefs:
+            prefs['deep_verification'] = prefs['verification_approfondie']
+        del prefs['verification_approfondie']
+
+
+_migrate_old_prefs()
+
+
+def configured_drives():
+    '''Liste des disques configurés : [{'name', 'folder', 'keep'}] (un ou deux).'''
     ans = []
-    d1 = dict(prefs.defaults['disque1'], **prefs['disque1'])
-    if d1['dossier'].strip():
-        ans.append({'nom': d1['nom'].strip() or 'Disque 1', 'dossier': d1['dossier'].strip(), 'garder': int(d1['garder'])})
-    d2 = dict(prefs.defaults['disque2'], **prefs['disque2'])
-    if d2.get('actif') and d2['dossier'].strip():
-        ans.append({'nom': d2['nom'].strip() or 'Disque 2', 'dossier': d2['dossier'].strip(), 'garder': int(d2['garder'])})
+    d1 = dict(prefs.defaults['drive1'], **prefs['drive1'])
+    if d1['folder'].strip():
+        ans.append({'name': d1['name'].strip() or 'Disque 1', 'folder': d1['folder'].strip(), 'keep': int(d1['keep'])})
+    d2 = dict(prefs.defaults['drive2'], **prefs['drive2'])
+    if d2.get('enabled') and d2['folder'].strip():
+        ans.append({'name': d2['name'].strip() or 'Disque 2', 'folder': d2['folder'].strip(), 'keep': int(d2['keep'])})
     return ans
 
 
-def etiquette_volume(chemin):
-    '''Étiquette Windows du volume qui contient chemin (ex. « Sauvegardes »), ou ''.'''
+def volume_label(path):
+    '''Étiquette Windows du volume qui contient path (ex. « Sauvegardes »), ou ''.'''
     try:
-        racine = os.path.splitdrive(os.path.abspath(chemin))[0] + '\\'
-        tampon = ctypes.create_unicode_buffer(261)
-        if ctypes.windll.kernel32.GetVolumeInformationW(racine, tampon, 261, None, None, None, None, 0):
-            return tampon.value.strip()
+        root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
+        buf = ctypes.create_unicode_buffer(261)
+        if ctypes.windll.kernel32.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0):
+            return buf.value.strip()
     except Exception:
         pass
     return ''
 
 
-class BlocDisque(QGroupBox):
-    def __init__(self, titre, valeurs, numero, facultatif=False, parent=None):
-        QGroupBox.__init__(self, titre, parent)
-        self.numero = numero
-        if facultatif:
+class DriveBox(QGroupBox):
+    def __init__(self, title, values, number, optional=False, parent=None):
+        QGroupBox.__init__(self, title, parent)
+        self.number = number
+        if optional:
             self.setCheckable(True)
-            self.setChecked(bool(valeurs.get('actif')))
+            self.setChecked(bool(values.get('enabled')))
         f = QFormLayout(self)
-        self.nom = QLineEdit(valeurs['nom'], self)
-        self.nom.setToolTip('Nom affiché dans le menu et dans les messages.')
-        f.addRow('Nom du disque :', self.nom)
+        self.name = QLineEdit(values['name'], self)
+        self.name.setToolTip('Nom affiché dans le menu et dans les messages.')
+        f.addRow('Nom du disque :', self.name)
 
-        self.dossier = QLineEdit(valeurs['dossier'], self)
-        self.dossier.setToolTip('Dossier de base, par exemple E:\\Sauvegardes. Le module y utilise les sous-dossiers\n'
-                                f'{logique.SOUS_DOSSIER_EXPORT} et {logique.SOUS_DOSSIER_CONFIG}.')
+        self.folder = QLineEdit(values['folder'], self)
+        self.folder.setToolTip('Dossier de base, par exemple E:\\Sauvegardes. Le module y utilise les sous-dossiers\n'
+                               f'{logic.EXPORT_SUBDIR} et {logic.CONFIG_SUBDIR}.')
         b = QPushButton('Parcourir…', self)
-        b.clicked.connect(self.choisir)
+        b.clicked.connect(self.choose_folder)
         h = QHBoxLayout()
-        h.addWidget(self.dossier, 1), h.addWidget(b)
+        h.addWidget(self.folder, 1), h.addWidget(b)
         f.addRow('Dossier de base :', h)
 
-        self.garder = QSpinBox(self)
-        self.garder.setRange(0, 99)
-        self.garder.setSpecialValueText('Tout garder')
-        self.garder.setSuffix(' dernière(s)')
-        self.garder.setValue(int(valeurs['garder']))
-        self.garder.setToolTip('Nombre de sauvegardes backup_MM_YYYY à garder sur ce disque.\n'
-                               '« Tout garder » : rien n\'est jamais supprimé (sauf le remplacement du mois en cours).')
-        f.addRow('Sauvegardes à garder :', self.garder)
+        self.keep = QSpinBox(self)
+        self.keep.setRange(0, 99)
+        self.keep.setSpecialValueText('Tout garder')
+        self.keep.setSuffix(' dernière(s)')
+        self.keep.setValue(int(values['keep']))
+        self.keep.setToolTip('Nombre de sauvegardes backup_MM_YYYY à garder sur ce disque.\n'
+                             '« Tout garder » : rien n\'est jamais supprimé (sauf le remplacement du mois en cours).')
+        f.addRow('Sauvegardes à garder :', self.keep)
 
-        self.etat = QLabel(self)
-        f.addRow('État :', self.etat)
-        self.dossier.textChanged.connect(self.maj_etat)
-        self.maj_etat()
+        self.status = QLabel(self)
+        f.addRow('État :', self.status)
+        self.folder.textChanged.connect(self.update_status)
+        self.update_status()
 
-    def maj_etat(self):
-        d = self.dossier.text().strip()
+    def update_status(self):
+        d = self.folder.text().strip()
         if not d:
-            self.etat.setText('aucun dossier choisi')
-        elif logique.est_monte(d):
-            self.etat.setText('monté (dossier trouvé)')
+            self.status.setText('aucun dossier choisi')
+        elif logic.is_mounted(d):
+            self.status.setText('monté (dossier trouvé)')
         else:
-            self.etat.setText('non monté (dossier introuvable pour l\'instant)')
+            self.status.setText('non monté (dossier introuvable pour l\'instant)')
 
-    def choisir(self):
-        d = choose_dir(self, f'sauvegarder-dossier-disque-{self.numero}',
+    def choose_folder(self):
+        d = choose_dir(self, f'sauvegarder-dossier-disque-{self.number}',
                        'Choisir le dossier de base des sauvegardes (par exemple E:\\Sauvegardes)')
         if not d:
             return
-        self.dossier.setText(os.path.normpath(d))
-        etiquette = etiquette_volume(d)
-        if etiquette and self.nom.text().strip() in ('',) + NOMS_PAR_DEFAUT:
-            self.nom.setText(etiquette)
+        self.folder.setText(os.path.normpath(d))
+        label = volume_label(d)
+        if label and self.name.text().strip() in ('',) + DEFAULT_NAMES:
+            self.name.setText(label)
 
-    def valeurs(self):
-        return {'nom': self.nom.text().strip(), 'dossier': self.dossier.text().strip(), 'garder': self.garder.value()}
+    def values(self):
+        return {'name': self.name.text().strip(), 'folder': self.folder.text().strip(), 'keep': self.keep.value()}
 
 
 class ConfigWidget(QWidget):
@@ -107,46 +126,46 @@ class ConfigWidget(QWidget):
         l = QVBoxLayout(self)
         intro = QLabel(
             'Chaque sauvegarde va dans un dossier <b>backup_MM_AAAA</b> (mois en cours) sous le dossier de base :<br>'
-            f'• <b>{logique.SOUS_DOSSIER_EXPORT}</b> pour « Exporter toutes les données »,<br>'
-            f'• <b>{logique.SOUS_DOSSIER_CONFIG}</b> pour « Exporter la configuration ».<br>'
+            f'• <b>{logic.EXPORT_SUBDIR}</b> pour « Exporter toutes les données »,<br>'
+            f'• <b>{logic.CONFIG_SUBDIR}</b> pour « Exporter la configuration ».<br>'
             'Une nouvelle sauvegarde dans le même mois remplace celle du mois.')
         intro.setWordWrap(True)
         l.addWidget(intro)
-        d1 = dict(prefs.defaults['disque1'], **prefs['disque1'])
-        d2 = dict(prefs.defaults['disque2'], **prefs['disque2'])
-        self.disque1 = BlocDisque('Disque principal', d1, 1, parent=self)
-        self.disque2 = BlocDisque('Utiliser un second disque (facultatif)', d2, 2, facultatif=True, parent=self)
-        l.addWidget(self.disque1)
-        l.addWidget(self.disque2)
-        self.approfondie = QCheckBox('Après un export complet, relire tout l\'export pour le contrôler (plus sûr, plus long)', self)
-        self.approfondie.setChecked(bool(prefs['verification_approfondie']))
-        self.approfondie.setToolTip('Sans cette option, le module vérifie les parties, leur numérotation, l\'index et les tailles.\n'
-                                    'Avec, il relit en plus chaque fichier de l\'export et contrôle son empreinte.')
-        l.addWidget(self.approfondie)
+        d1 = dict(prefs.defaults['drive1'], **prefs['drive1'])
+        d2 = dict(prefs.defaults['drive2'], **prefs['drive2'])
+        self.drive1 = DriveBox('Disque principal', d1, 1, parent=self)
+        self.drive2 = DriveBox('Utiliser un second disque (facultatif)', d2, 2, optional=True, parent=self)
+        l.addWidget(self.drive1)
+        l.addWidget(self.drive2)
+        self.deep = QCheckBox('Après un export complet, relire tout l\'export pour le contrôler (plus sûr, plus long)', self)
+        self.deep.setChecked(bool(prefs['deep_verification']))
+        self.deep.setToolTip('Sans cette option, le module vérifie les parties, leur numérotation, l\'index et les tailles.\n'
+                             'Avec, il relit en plus chaque fichier de l\'export et contrôle son empreinte.')
+        l.addWidget(self.deep)
         l.addStretch(1)
 
     def validate(self):
-        v1, v2 = self.disque1.valeurs(), self.disque2.valeurs()
-        deux = self.disque2.isChecked()
-        probleme = None
-        if not v1['dossier']:
-            probleme = 'Choisissez le dossier de base du disque principal.'
-        elif deux and not v2['dossier']:
-            probleme = 'Choisissez le dossier de base du second disque, ou décochez « Utiliser un second disque ».'
-        elif deux and os.path.normcase(os.path.normpath(v1['dossier'])) == os.path.normcase(os.path.normpath(v2['dossier'])):
-            probleme = 'Les deux disques ont le même dossier de base.'
-        elif deux and (v1['nom'] or 'Disque 1').lower() == (v2['nom'] or 'Disque 2').lower():
-            probleme = 'Les deux disques doivent avoir des noms différents.'
-        if probleme:
-            error_dialog(self, 'Réglages incomplets', probleme, show=True)
+        v1, v2 = self.drive1.values(), self.drive2.values()
+        both = self.drive2.isChecked()
+        problem = None
+        if not v1['folder']:
+            problem = 'Choisissez le dossier de base du disque principal.'
+        elif both and not v2['folder']:
+            problem = 'Choisissez le dossier de base du second disque, ou décochez « Utiliser un second disque ».'
+        elif both and os.path.normcase(os.path.normpath(v1['folder'])) == os.path.normcase(os.path.normpath(v2['folder'])):
+            problem = 'Les deux disques ont le même dossier de base.'
+        elif both and (v1['name'] or 'Disque 1').lower() == (v2['name'] or 'Disque 2').lower():
+            problem = 'Les deux disques doivent avoir des noms différents.'
+        if problem:
+            error_dialog(self, 'Réglages incomplets', problem, show=True)
             return False
         return True
 
     def save_settings(self):
-        v1, v2 = self.disque1.valeurs(), self.disque2.valeurs()
-        v1['nom'] = v1['nom'] or 'Disque 1'
-        v2['nom'] = v2['nom'] or 'Disque 2'
-        v2['actif'] = self.disque2.isChecked()
-        prefs['disque1'] = v1
-        prefs['disque2'] = v2
-        prefs['verification_approfondie'] = self.approfondie.isChecked()
+        v1, v2 = self.drive1.values(), self.drive2.values()
+        v1['name'] = v1['name'] or 'Disque 1'
+        v2['name'] = v2['name'] or 'Disque 2'
+        v2['enabled'] = self.drive2.isChecked()
+        prefs['drive1'] = v1
+        prefs['drive2'] = v2
+        prefs['deep_verification'] = self.deep.isChecked()

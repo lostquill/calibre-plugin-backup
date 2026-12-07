@@ -68,12 +68,12 @@ Under the base folder of each location (for example `E:\Backups`):
 
 ## Installing
 
-**From this folder (for example after `git clone` on a new computer):** close Calibre and double-click `installer.cmd`. It rebuilds `Sauvegarder.zip` from the sources and installs it into Calibre. Then go to step 3.
+**From this folder (for example after `git clone` on a new computer):** close Calibre and double-click `install.cmd`. It rebuilds `CalibreBackup.zip` from the sources and installs it into Calibre. Then go to step 3.
 
 **By hand:**
 
-1. Get `Sauvegarder.zip` from this repository. A copy is also inside every configuration backup made by the plugin (`calibre_config_backups\backup_MM_YYYY\plugins\Sauvegarder.zip`).
-2. In Calibre: **Preferences** → **Plugins** → **Load plugin from file** → choose `Sauvegarder.zip` → accept the security warning.
+1. Get `CalibreBackup.zip` from this repository. A copy is also inside every configuration backup made by the plugin (`calibre_config_backups\backup_MM_YYYY\plugins\Sauvegarder.zip`: Calibre stores installed plugins under the plugin's name, so the copy has a different file name but the same content).
+2. In Calibre: **Preferences** → **Plugins** → **Load plugin from file** → choose the zip → accept the security warning.
 3. Calibre asks where to put the button: tick the main toolbar, then restart Calibre.
 4. If the button does not show up: **Preferences** → **Toolbars & menus** → "The main toolbar" → select **Sauvegarder** on the left → right arrow → **Apply**.
 
@@ -119,11 +119,11 @@ By hand, without the plugin: close Calibre and copy the content of the backup fo
 
 ## Development
 
-- `logique.py`: all the logic (names, sorting, rotation, safe replacement, checks, restore), with no dependency on Calibre or Qt.
-- `export_calibre.py`: the call to Calibre's export. `ui.py`: button, menu, progress, summary. `config.py`: settings.
-- `restauration.py`: restore window. `restauration_externe.py`: the small helper that waits for Calibre to close, restores, then restarts Calibre.
-- Tests: `"C:\Program Files\Calibre2\calibre-debug.exe" -e tests\test_logique.py` (temporary folders only).
-- Icon: `outils\faire_icone.py`. Zip: `outils\construire_zip.py`.
+- `logic.py`: all the logic (names, sorting, rotation, safe replacement, checks, restore), with no dependency on Calibre or Qt.
+- `calibre_export.py`: the call to Calibre's export. `ui.py`: button, menu, progress, summary. `config.py`: settings.
+- `restore_dialog.py`: restore window. `restore_helper.py`: the small helper that waits for Calibre to close, restores, then restarts Calibre.
+- Tests: `"C:\Program Files\Calibre2\calibre-debug.exe" -e tests\test_logic.py` (temporary folders only).
+- Icon: `tools\make_icon.py`. Zip: `tools\build_zip.py`.
 
 ## License
 

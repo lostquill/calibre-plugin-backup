@@ -9,54 +9,54 @@
 
 import os
 
-from calibre_plugins.sauvegarder import logique
+from calibre_plugins.calibre_backup import logic
 
 
-class ApiCalibreChangee(logique.ErreurSauvegarde):
-    api_changee = True
+class CalibreApiChanged(logic.BackupError):
+    api_changed = True
 
 
-def bibliotheques_connues():
+def known_libraries():
     '''{chemin: nombre d'utilisations} de toutes les bibliothèques connues de Calibre.'''
     try:
         from calibre.utils.exim import all_known_libraries
     except Exception as e:
-        raise ApiCalibreChangee(f'La fonction d\'export de Calibre a changé ({e}).')
+        raise CalibreApiChanged(f'La fonction d\'export de Calibre a changé ({e}).')
     return all_known_libraries()
 
 
-def taille_estimee(bibliotheques):
+def estimated_size(libraries):
     from calibre.constants import config_dir
     total = 0
-    for chemin in bibliotheques:
-        total += logique.taille_dossier(chemin)[1]
-    return total + logique.taille_dossier(config_dir)[1]
+    for path in libraries:
+        total += logic.folder_size(path)[1]
+    return total + logic.folder_size(config_dir)[1]
 
 
-def exporter(destination, bibliotheques, db_ouverte, abort, progress1=None, progress2=None):
-    '''Export complet dans `destination` (dossier vide). Lève Annulation si abort.'''
+def export(destination, libraries, open_db, abort, progress1=None, progress2=None):
+    '''Export complet dans `destination` (dossier vide). Lève Cancelled si abort.'''
     try:
-        from calibre.utils.exim import export
+        from calibre.utils.exim import export as calibre_export
     except Exception as e:
-        raise ApiCalibreChangee(f'La fonction d\'export de Calibre est introuvable ({e}).')
+        raise CalibreApiChanged(f'La fonction d\'export de Calibre est introuvable ({e}).')
     # La bibliothèque ouverte doit être exportée à travers la connexion de Calibre lui-même
     # (dbmap) : l'export prend alors le verrou de la base, ce qui met en pause l'indexation
     # « recherche plein texte ». Sinon Calibre ouvre une 2e connexion, et tant que l'indexation
     # écrit dans full-text-search.db, la copie de ce fichier recommence sans fin (vu le 06/12/2026).
     # export() cherche dans dbmap avec la clé telle quelle : on la donne donc déjà normalisée.
     dbmap = {}
-    if db_ouverte is not None:
-        ouverte = os.path.normcase(os.path.abspath(db_ouverte.library_path))
-        dbmap[ouverte] = db_ouverte.new_api
-        bibliotheques = {(ouverte if os.path.normcase(os.path.abspath(p)) == ouverte else p): n
-                         for p, n in dict(bibliotheques).items()}
+    if open_db is not None:
+        open_path = os.path.normcase(os.path.abspath(open_db.library_path))
+        dbmap[open_path] = open_db.new_api
+        libraries = {(open_path if os.path.normcase(os.path.abspath(p)) == open_path else p): n
+                     for p, n in dict(libraries).items()}
     if os.listdir(destination):
-        raise logique.ErreurSauvegarde('Le dossier temporaire d\'export n\'est pas vide.')
+        raise logic.BackupError('Le dossier temporaire d\'export n\'est pas vide.')
     try:
-        export(destination, library_paths=dict(bibliotheques), dbmap=dbmap,
-               progress1=progress1, progress2=progress2, abort=abort)
+        calibre_export(destination, library_paths=dict(libraries), dbmap=dbmap,
+                       progress1=progress1, progress2=progress2, abort=abort)
     except TypeError as e:
-        raise ApiCalibreChangee(f'La fonction d\'export de Calibre ne s\'appelle plus de la même façon ({e}).')
+        raise CalibreApiChanged(f'La fonction d\'export de Calibre ne s\'appelle plus de la même façon ({e}).')
     if abort is not None and abort.is_set():
-        raise logique.Annulation()
-    return {'bibliotheques': list(bibliotheques)}
+        raise logic.Cancelled()
+    return {'libraries': list(libraries)}
