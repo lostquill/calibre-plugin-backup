@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-# Dessine images/icon.png (fond bleu franc, dessin blanc : visible en thème sombre comme clair).
+# Draws images/icon.png (solid blue background, white drawing: visible in dark and light themes).
 #   "C:\Program Files\Calibre2\calibre-debug.exe" -e tools\make_icon.py
 import os
 
@@ -11,7 +11,7 @@ img.fill(Qt.GlobalColor.transparent)
 p = QPainter(img)
 p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-# fond : carré arrondi bleu, fin liseré blanc pour se détacher de tout fond
+# background: blue rounded square, thin white outline to stand out on any background
 p.setPen(QPen(QColor('#ffffff'), 8))
 p.setBrush(QBrush(QColor('#1976d2')))
 p.drawRoundedRect(QRectF(10, 10, SIZE - 20, SIZE - 20), 46, 46)
@@ -20,7 +20,7 @@ white = QColor('#ffffff')
 p.setPen(Qt.PenStyle.NoPen)
 p.setBrush(QBrush(white))
 
-# flèche vers le bas
+# down arrow
 arrow = QPainterPath()
 arrow.moveTo(QPointF(108, 44))
 arrow.lineTo(QPointF(148, 44))
@@ -32,7 +32,7 @@ arrow.lineTo(QPointF(108, 104))
 arrow.closeSubpath()
 p.drawPath(arrow)
 
-# disque externe : boîtier blanc avec un voyant bleu
+# external drive: white case with a blue light
 p.drawRoundedRect(QRectF(46, 172, 164, 44), 12, 12)
 p.setBrush(QBrush(QColor('#1976d2')))
 p.drawEllipse(QPointF(182, 194), 9, 9)

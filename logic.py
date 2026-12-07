@@ -1,14 +1,14 @@
 #!/usr/bin/env python
-# Module Calibre « Sauvegarder » : logique de sauvegarde.
+# Calibre plugin « Sauvegarder »: backup logic.
 #
-# Ce fichier ne dépend ni de Calibre ni de Qt : il se teste tout seul
-# (voir tests/test_logic.py). Règles de sécurité appliquées ici :
-#   - on écrit d'abord dans un dossier temporaire « .en_cours_backup_MM_YYYY »
-#     sur le disque cible, on vérifie, puis seulement on met en place ;
-#   - rien n'est supprimé tant que la nouvelle sauvegarde n'est pas vérifiée ;
-#   - on ne touche qu'aux dossiers nommés exactement backup_MM_YYYY, et
-#     seulement dans calibre_metadata_backups et calibre_config_backups ;
-#   - la sauvegarde qui vient d'être créée n'est jamais supprimée.
+# This file depends on neither Calibre nor Qt: it can be tested on its own
+# (see tests/test_logic.py). Safety rules enforced here:
+#   - a backup is first written to a temporary folder ".en_cours_backup_MM_YYYY"
+#     on the target drive, verified, and only then moved into place;
+#   - nothing is deleted until the new backup has been verified;
+#   - only folders named exactly backup_MM_YYYY are ever touched, and
+#     only inside calibre_metadata_backups and calibre_config_backups;
+#   - the backup that was just created is never deleted.
 
 import datetime
 import errno
@@ -27,32 +27,32 @@ CONFIG_SUBDIR = 'calibre_config_backups'
 SUBDIRS = {'export': EXPORT_SUBDIR, 'config': CONFIG_SUBDIR}
 
 BACKUP_NAME_RE = re.compile(r'^backup_(\d{2})_(\d{4})$')
-# Préfixes écrits sur les disques : ne pas les changer, sinon repair() ne reconnaîtrait plus
-# les restes laissés par une version précédente.
+# Prefixes written to the drives: do not change them, or repair() would no longer recognize
+# leftovers from a previous version.
 IN_PROGRESS_PREFIX = '.en_cours_'
 OLD_PREFIX = '.ancienne_'
 
-# Format des fichiers part-NNNN.calibre-data (identique à calibre.utils.exim.Exporter)
+# Format of the part-NNNN.calibre-data files (same as calibre.utils.exim.Exporter)
 PART_NAME_RE = re.compile(r'^part-(\d{4,})\.calibre-data$')
-PART_TRAILER_FMT = '!II?'   # numéro de partie, version, « dernière partie »
+PART_TRAILER_FMT = '!II?'   # part number, version, "is last part"
 INDEX_SIZE_FMT = '!Q'
 TRAILER_SIZE = struct.calcsize(PART_TRAILER_FMT)
 INDEX_SIZE_SIZE = struct.calcsize(INDEX_SIZE_FMT)
 
 
 class BackupError(Exception):
-    '''Erreur expliquée en français, à montrer telle quelle.'''
+    '''Error explained in French, shown to the user as is.'''
 
 
 class Cancelled(Exception):
-    '''L'utilisatrice a cliqué sur Annuler.'''
+    '''The user clicked Cancel.'''
 
 
 class NotMounted(BackupError):
-    '''Le dossier de base du disque n'existe pas (disque non monté).'''
+    '''The drive's base folder does not exist (drive not mounted).'''
 
 
-# ---------------------------------------------------------------- noms et tri
+# ------------------------------------------------------------ names and sorting
 
 def backup_name(date=None):
     date = date or datetime.date.today()
@@ -60,7 +60,7 @@ def backup_name(date=None):
 
 
 def sort_key(name):
-    '''(année, mois) pour un nom backup_MM_YYYY valide, sinon None.'''
+    '''(year, month) for a valid backup_MM_YYYY name, otherwise None.'''
     m = BACKUP_NAME_RE.match(name)
     if not m:
         return None
@@ -75,7 +75,7 @@ def sort_newest_first(names):
 
 
 def list_backups(root):
-    '''Dossiers backup_MM_YYYY de root, du plus récent au plus ancien.'''
+    '''backup_MM_YYYY folders in root, newest first.'''
     try:
         names = [n for n in os.listdir(root) if os.path.isdir(os.path.join(root, n))]
     except FileNotFoundError:
@@ -84,8 +84,8 @@ def list_backups(root):
 
 
 def to_delete(names, keep, current):
-    '''Sauvegardes à supprimer pour n'en garder que `keep` (0 = tout garder).
-    `current` (celle qui vient d'être créée) n'est jamais dans le résultat.'''
+    '''Backups to delete so that only `keep` remain (0 = keep everything).
+    `current` (the one just created) is never in the result.'''
     if not keep or keep < 1:
         return []
     ordered = sort_newest_first(names)
@@ -96,7 +96,7 @@ def is_mounted(base_dir):
     return bool(base_dir) and os.path.isdir(base_dir)
 
 
-# ------------------------------------------------------------------ affichage
+# -------------------------------------------------------------------- display
 
 def format_size(num_bytes):
     num_bytes = float(num_bytes or 0)
@@ -120,7 +120,7 @@ def format_duration(seconds):
 
 
 def folder_size(path, exclude_top_level=()):
-    '''(nombre de fichiers, octets) d'un dossier.'''
+    '''(file count, bytes) of a folder.'''
     exclude = {e.lower() for e in exclude_top_level}
     count = total = 0
     for dirpath, dirnames, filenames in os.walk(path):
@@ -135,10 +135,10 @@ def folder_size(path, exclude_top_level=()):
     return count, total
 
 
-# ---------------------------------------------------- suppressions surveillées
+# ------------------------------------------------------------ guarded deletion
 
 def _guard(root, name):
-    '''Refuse toute suppression/renommage hors des dossiers de sauvegarde.'''
+    '''Refuses any deletion or rename outside the backup folders.'''
     base = os.path.basename(os.path.normpath(root))
     if base not in SUBDIRS.values():
         raise BackupError(f'Sécurité : « {root} » n\'est pas un dossier de sauvegarde du module.')
@@ -171,14 +171,14 @@ def _rename(root, old, new, attempts=5):
             os.rename(os.path.join(root, old), os.path.join(root, new))
             return
         except PermissionError:
-            # un antivirus ou l'Explorateur tient parfois le dossier une seconde
+            # an antivirus or Explorer sometimes holds the folder for a second
             if i == attempts - 1:
                 raise
             time.sleep(1)
 
 
 def repair(root, log=lambda s: None):
-    '''Nettoie les restes d'une sauvegarde interrompue (coupure, plantage).'''
+    '''Cleans up leftovers of an interrupted backup (power cut, crash).'''
     try:
         names = os.listdir(root)
     except FileNotFoundError:
@@ -198,15 +198,15 @@ def repair(root, log=lambda s: None):
             log(f'Dossier temporaire incomplet supprimé : {name}')
 
 
-# -------------------------------------------------------- une sauvegarde sûre
+# ---------------------------------------------------------------- safe backup
 
 def back_up(base_dir, kind, keep, fill, verify, *, date=None,
             dry_run=False, needed_bytes=0, log=lambda s: None):
-    '''Crée (ou remplace) backup_MM_YYYY dans base_dir/<sous-dossier de kind>.
+    '''Creates (or replaces) backup_MM_YYYY in base_dir/<subfolder for kind>.
 
-    fill(tmp)          écrit la sauvegarde dans le dossier temporaire, renvoie des infos ;
-    verify(tmp, info)  lève une exception si la sauvegarde n'est pas bonne.
-    Renvoie un dictionnaire de résultat. En cas d'échec, rien n'est supprimé.'''
+    fill(tmp)          writes the backup into the temporary folder, returns info;
+    verify(tmp, info)  raises an exception if the backup is not good.
+    Returns a result dict. On failure, nothing is deleted.'''
     if not is_mounted(base_dir):
         raise NotMounted(f'Dossier introuvable : {base_dir} (disque non monté ?)')
     root = os.path.join(base_dir, SUBDIRS[kind])
@@ -244,7 +244,7 @@ def back_up(base_dir, kind, keep, fill, verify, *, date=None,
         log('Vérification de la nouvelle sauvegarde…')
         check = verify(tmp, info) or {}
     except BaseException:
-        # échec ou annulation : on retire le temporaire, on ne touche à rien d'autre
+        # failure or cancellation: remove the temporary folder, touch nothing else
         try:
             delete_backup(root, tmp_name)
         except OSError:
@@ -252,7 +252,7 @@ def back_up(base_dir, kind, keep, fill, verify, *, date=None,
         raise
     res.update(check)
 
-    # mise en place : l'ancienne du mois n'est supprimée qu'une fois la nouvelle en place
+    # swap in: the month's old backup is deleted only once the new one is in place
     if exists:
         _rename(root, name, old_name)
     try:
@@ -270,7 +270,7 @@ def back_up(base_dir, kind, keep, fill, verify, *, date=None,
             res['warnings'].append(f'L\'ancienne version de {name} n\'a pas pu être retirée ({e}) ; '
                                    f'elle le sera à la prochaine sauvegarde.')
 
-    # rotation : seulement après un succès, jamais la sauvegarde du mois courant
+    # rotation: only after a success, never the current month's backup
     for n in to_delete(list_backups(root), keep, name):
         try:
             delete_backup(root, n)
@@ -295,9 +295,9 @@ def explain_error(e, base_dir):
 
 def run_on_drives(drives, kind, fill, verify, *, needed_bytes=0, date=None,
                   dry_run=False, abort=None, progress=None, log=lambda s: None):
-    '''Fait la sauvegarde sur chaque disque ; une erreur sur l'un n'arrête pas l'autre.
-    drives : liste de dictionnaires {'name', 'folder', 'keep'}.
-    fill(tmp, drive) et verify(tmp, info) : voir back_up().'''
+    '''Runs the backup on each drive; an error on one does not stop the other.
+    drives: list of dicts {'name', 'folder', 'keep'}.
+    fill(tmp, drive) and verify(tmp, info): see back_up().'''
     results = []
     cancelled = False
     for i, d in enumerate(drives):
@@ -337,7 +337,7 @@ def run_on_drives(drives, kind, fill, verify, *, needed_bytes=0, date=None,
 
 
 def summary_text(results, kind, dry_run=False):
-    '''(level, title, lines) ; level = 'ok', 'warning' ou 'error'.'''
+    '''(level, title, lines); level is 'ok', 'warning' or 'error'.'''
     what = 'Export de toutes les données' if kind == 'export' else 'Export de la configuration'
     lines = []
     ok_count = 0
@@ -375,10 +375,10 @@ def summary_text(results, kind, dry_run=False):
     return 'error', f'{what} : aucune sauvegarde faite', lines
 
 
-# ----------------------------------------------------- copie de configuration
+# ------------------------------------------------------------- config copy
 
 def list_files(src, exclude=('caches',)):
-    '''(dossiers, fichiers) en chemins relatifs ; `exclude` = dossiers du premier niveau.'''
+    '''(dirs, files) as relative paths; `exclude` lists top-level folders to skip.'''
     exclude = {e.lower() for e in exclude}
     dirs, files = [], []
     for dirpath, dirnames, filenames in os.walk(src):
@@ -393,7 +393,7 @@ def list_files(src, exclude=('caches',)):
 
 
 def copy_config(src, dest, abort=None, progress=None, exclude=('caches',)):
-    '''Copie src vers dest (sans `exclude`). Renvoie {'expected': {relatif: taille}, 'skipped': [...]}.'''
+    '''Copies src to dest (without `exclude`). Returns {'expected': {relative: size}, 'skipped': [...]}.'''
     dirs, files = list_files(src, exclude)
     for d in dirs:
         os.makedirs(os.path.join(dest, d), exist_ok=True)
@@ -412,11 +412,11 @@ def copy_config(src, dest, abort=None, progress=None, exclude=('caches',)):
                 if os.path.getsize(d) == size:
                     expected[rel] = size
                     break
-                # le fichier a changé pendant la copie (Calibre ouvert) : on recommence
+                # the file changed during the copy (Calibre is open): try again
             except FileNotFoundError:
                 if not os.path.isdir(dest):
-                    raise  # c'est la destination qui a disparu
-                skipped.append(rel)  # fichier temporaire de Calibre disparu entre-temps
+                    raise  # the destination itself has disappeared
+                skipped.append(rel)  # a Calibre temporary file vanished in the meantime
                 break
             except PermissionError:
                 if attempt == 2:
@@ -430,7 +430,7 @@ def copy_config(src, dest, abort=None, progress=None, exclude=('caches',)):
 
 
 def verify_copy(dest, info):
-    '''Compare la copie (nombre de fichiers et tailles) à ce qui a été lu dans la source.'''
+    '''Compares the copy (file count and sizes) with what was read from the source.'''
     expected = info['expected']
     _, present = list_files(dest, exclude=())
     present = set(present)
@@ -450,12 +450,12 @@ def verify_copy(dest, info):
     return {'file_count': len(expected), 'bytes': total}
 
 
-# ------------------------------------------- vérification d'un export Calibre
+# ------------------------------------------------- Calibre export verification
 
 def verify_export(folder, deep=False, expected_libraries=None, abort=None, progress=None):
-    '''Vérifie un export « part-NNNN.calibre-data » : toutes les parties présentes,
-    numérotation continue, index JSON lisible dans la dernière, tailles cohérentes
-    avec l'index. deep=True relit tout et contrôle l'empreinte de chaque fichier.'''
+    '''Checks a "part-NNNN.calibre-data" export: all parts present, continuous
+    numbering, readable JSON index in the last part, sizes consistent with the
+    index. deep=True re-reads everything and checks every file's hash.'''
     def fail(msg):
         raise BackupError('Vérification de l\'export échouée : ' + msg)
 
@@ -514,7 +514,7 @@ def verify_export(folder, deep=False, expected_libraries=None, abort=None, progr
         if set(index['libraries']) != expected:
             fail('les bibliothèques exportées ne sont pas celles attendues.')
 
-    # tailles : chaque fichier de l'index doit tenir dans les parties de données (1 à n-1)
+    # sizes: every file in the index must fit within the data parts (1 to n-1)
     data = {num: sizes[num] - TRAILER_SIZE for num in range(1, n)}
     part_start, cumul = {}, 0
     for num in range(1, n):
@@ -578,7 +578,7 @@ def verify_export(folder, deep=False, expected_libraries=None, abort=None, progr
             'libraries': sorted(index['libraries'])}
 
 
-# ------------------------------------------- restauration de la configuration
+# --------------------------------------------------------- config restore
 
 CATEGORIES = (
     ('plugins', 'Modules d\'extension et leurs réglages'),
@@ -588,7 +588,7 @@ CATEGORIES = (
     ('global', 'Réglages généraux, dont le chemin de la bibliothèque (global.py.json)'),
 )
 DEFAULT_CATEGORIES = ('plugins', 'layout', 'icons', 'other')
-# le module lui-même et ses réglages (chemins des disques) ne sont jamais remplacés
+# the plugin itself and its settings (drive paths) are never overwritten
 PROTECTED = ('plugins/sauvegarder.zip', 'plugins/sauvegarder.json')
 PLUGIN_NAME = 'Sauvegarder'
 
@@ -608,7 +608,7 @@ def config_category(rel):
 
 
 def available_config_backups(drives):
-    '''[(nom du disque, nom backup_MM_YYYY, chemin)] des disques montés, plus récentes d'abord.'''
+    '''[(drive name, backup_MM_YYYY name, path)] on mounted drives, newest first.'''
     ans = []
     for d in drives:
         if not is_mounted(d['folder']):
@@ -621,7 +621,7 @@ def available_config_backups(drives):
 
 
 def restore_plan(backup_dir, categories):
-    '''Fichiers (chemins relatifs) qui seraient recopiés, par catégorie choisie.'''
+    '''Files (relative paths) that would be copied back, per selected category.'''
     if not os.path.isdir(backup_dir):
         raise BackupError(f'Sauvegarde introuvable : {backup_dir}')
     _, files = list_files(backup_dir)
@@ -636,8 +636,8 @@ def restore_plan(backup_dir, categories):
 
 
 def _adapt_customize(path, config_dir, plugin_entry):
-    '''Après restauration de customize.py.json : garde le module Sauvegarder inscrit et
-    fait pointer chaque module vers le dossier plugins de CET ordinateur.'''
+    '''After customize.py.json is restored: keeps the Sauvegarder plugin registered and
+    points every plugin to the plugins folder of THIS computer.'''
     with open(path, encoding='utf-8') as f:
         data = json.load(f)
     plugins = data.setdefault('plugins', {})
@@ -656,9 +656,9 @@ def _adapt_customize(path, config_dir, plugin_entry):
 
 
 def restore_config(backup_dir, config_dir, files, safety_dir, log=lambda s: None):
-    '''Recopie `files` de la sauvegarde vers config_dir (Calibre doit être FERMÉ).
-    1. copie de sécurité complète de la configuration actuelle dans safety_dir, vérifiée ;
-    2. copie des fichiers ; en cas d'erreur, la configuration est remise comme avant.'''
+    '''Copies `files` from the backup into config_dir (Calibre must be CLOSED).
+    1. full, verified safety copy of the current configuration into safety_dir;
+    2. copy of the files; on error, the configuration is put back as it was.'''
     if not files:
         raise BackupError('Rien à restaurer.')
     for rel in files:
@@ -687,7 +687,7 @@ def restore_config(backup_dir, config_dir, files, safety_dir, log=lambda s: None
             shutil.copy2(s, d)
             if os.path.getsize(d) != os.path.getsize(s):
                 raise BackupError(f'{rel} : copie incomplète.')
-        # une fois tous les modules copiés : inscription des modules adaptée à cet ordinateur
+        # once all plugins are copied: adapt plugin registration to this computer
         for rel in files:
             if rel.replace('\\', '/').lower() == 'customize.py.json':
                 _adapt_customize(os.path.join(config_dir, rel), config_dir, plugin_entry)

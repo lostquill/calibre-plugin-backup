@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-# Petit programme lancé par le module « Sauvegarder » pour restaurer la configuration.
-# Il attend que Calibre soit fermé (Calibre réécrit sa configuration en se fermant),
-# fait une copie de sécurité, recopie les fichiers choisis, puis relance Calibre.
-# Usage : calibre-debug.exe -e restore_helper.py job.json
+# Small program started by the « Sauvegarder » plugin to restore the configuration.
+# It waits for Calibre to close (Calibre rewrites its configuration when closing),
+# makes a safety copy, copies the selected files back, then restarts Calibre.
+# Usage: calibre-debug.exe -e restore_helper.py job.json
 import ctypes
 import json
 import os
@@ -21,7 +21,7 @@ def wait_for_exit(pid, timeout_ms):
     k.OpenProcess.restype = ctypes.c_void_p
     h = k.OpenProcess(SYNCHRONIZE, False, int(pid))
     if not h:
-        return True  # déjà fermé
+        return True  # already closed
     try:
         return k.WaitForSingleObject(ctypes.c_void_p(h), int(timeout_ms)) == 0
     finally:

@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-# Appel de l'export complet de Calibre (le même que « Exporter/importer toutes les
-# données de Calibre »). Les fichiers part-NNNN.calibre-data sont produits par Calibre
-# lui-même : ici on ne choisit que le dossier de destination.
+# Call to Calibre's full export (the same as "Export/import all calibre data").
+# The part-NNNN.calibre-data files are produced by Calibre itself: this module only
+# picks the destination folder.
 #
-# Ces fonctions sont internes à Calibre (calibre.utils.exim). Vérifié sur Calibre 9.19.0 :
+# These functions are Calibre internals (calibre.utils.exim). Checked on Calibre 9.19.0:
 #   export(destdir, library_paths=None, dbmap=None, progress1=None, progress2=None, abort=None)
-# L'appel reproduit celui de l'écran natif (calibre/gui2/dialogs/exim.py, run_export_action).
+# The call mirrors the one made by the built-in screen (calibre/gui2/dialogs/exim.py, run_export_action).
 
 import os
 
@@ -17,7 +17,7 @@ class CalibreApiChanged(logic.BackupError):
 
 
 def known_libraries():
-    '''{chemin: nombre d'utilisations} de toutes les bibliothèques connues de Calibre.'''
+    '''{path: use count} of every library Calibre knows about.'''
     try:
         from calibre.utils.exim import all_known_libraries
     except Exception as e:
@@ -34,16 +34,16 @@ def estimated_size(libraries):
 
 
 def export(destination, libraries, open_db, abort, progress1=None, progress2=None):
-    '''Export complet dans `destination` (dossier vide). Lève Cancelled si abort.'''
+    '''Full export into `destination` (an empty folder). Raises Cancelled if aborted.'''
     try:
         from calibre.utils.exim import export as calibre_export
     except Exception as e:
         raise CalibreApiChanged(f'La fonction d\'export de Calibre est introuvable ({e}).')
-    # La bibliothèque ouverte doit être exportée à travers la connexion de Calibre lui-même
-    # (dbmap) : l'export prend alors le verrou de la base, ce qui met en pause l'indexation
-    # « recherche plein texte ». Sinon Calibre ouvre une 2e connexion, et tant que l'indexation
-    # écrit dans full-text-search.db, la copie de ce fichier recommence sans fin (vu le 06/12/2026).
-    # export() cherche dans dbmap avec la clé telle quelle : on la donne donc déjà normalisée.
+    # The open library must be exported through Calibre's own connection (dbmap): the export
+    # then takes the database lock, which pauses full-text search indexing. Otherwise Calibre
+    # opens a second connection, and while indexing writes to full-text-search.db, the copy of
+    # that file restarts endlessly (seen on 2026-12-06).
+    # export() looks up dbmap with the key as given, so the key is passed already normalized.
     dbmap = {}
     if open_db is not None:
         open_path = os.path.normcase(os.path.abspath(open_db.library_path))

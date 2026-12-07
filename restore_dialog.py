@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-# Module « Sauvegarder » : fenêtre « Restaurer la configuration… »
+# « Sauvegarder » plugin: "Restaurer la configuration…" (restore configuration) window
 
 from qt.core import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QLabel, QVBoxLayout
 
@@ -7,7 +7,7 @@ from calibre_plugins.calibre_backup import logic
 
 
 class RestoreDialog(QDialog):
-    '''Choix de la sauvegarde de configuration à restaurer et de ce qu'on en reprend.'''
+    '''Choice of the configuration backup to restore and of what to take back from it.'''
 
     def __init__(self, available, dry_run, parent=None):
         QDialog.__init__(self, parent)

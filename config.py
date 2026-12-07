@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-# Réglages du module « Sauvegarder » (Préférences → Modules d'extension → Sauvegarder → Personnaliser).
+# Settings of the « Sauvegarder » plugin (Preferences → Plugins → Sauvegarder → Customize plugin).
 
 import ctypes
 import os
@@ -10,7 +10,7 @@ from qt.core import QCheckBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLin
 
 from calibre_plugins.calibre_backup import logic
 
-# Stocké dans %APPDATA%\calibre\plugins\Sauvegarder.json
+# Stored in %APPDATA%\calibre\plugins\Sauvegarder.json
 prefs = JSONConfig('plugins/Sauvegarder')
 prefs.defaults['drive1'] = {'name': 'Disque 1', 'folder': '', 'keep': 0}
 prefs.defaults['drive2'] = {'enabled': False, 'name': 'Disque 2', 'folder': '', 'keep': 2}
@@ -18,12 +18,12 @@ prefs.defaults['deep_verification'] = False
 
 DEFAULT_NAMES = ('Disque 1', 'Disque 2')
 
-# Clés des réglages enregistrés par les versions 1.1.0 et antérieures
+# Settings keys saved by version 1.1.0 and earlier
 _OLD_KEYS = {'nom': 'name', 'dossier': 'folder', 'garder': 'keep', 'actif': 'enabled'}
 
 
 def _migrate_old_prefs():
-    '''Reprend une fois les réglages enregistrés avec les anciennes clés françaises.'''
+    '''One-time migration of settings saved with the old French keys.'''
     for old, new in (('disque1', 'drive1'), ('disque2', 'drive2')):
         if old in prefs:
             if new not in prefs:
@@ -39,7 +39,7 @@ _migrate_old_prefs()
 
 
 def configured_drives():
-    '''Liste des disques configurés : [{'name', 'folder', 'keep'}] (un ou deux).'''
+    '''Configured drives: [{'name', 'folder', 'keep'}] (one or two).'''
     ans = []
     d1 = dict(prefs.defaults['drive1'], **prefs['drive1'])
     if d1['folder'].strip():
@@ -51,7 +51,7 @@ def configured_drives():
 
 
 def volume_label(path):
-    '''Étiquette Windows du volume qui contient path (ex. « Sauvegardes »), ou ''.'''
+    '''Windows label of the volume that holds path (e.g. "Sauvegardes"), or ''.'''
     try:
         root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
         buf = ctypes.create_unicode_buffer(261)

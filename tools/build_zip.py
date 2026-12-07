@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-# Fabrique CalibreBackup.zip (le fichier à charger dans Calibre) à partir du dossier source.
+# Builds CalibreBackup.zip (the file to load into Calibre) from the source folder.
 #   "C:\Program Files\Calibre2\calibre-debug.exe" -e tools\build_zip.py
 import os
 import zipfile

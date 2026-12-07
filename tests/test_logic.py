@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-# Tests automatiques de la logique du module « Sauvegarder ».
-# À lancer avec le Python de Calibre :
+# Automated tests for the « Sauvegarder » plugin logic.
+# Run with Calibre's Python:
 #   "C:\Program Files\Calibre2\calibre-debug.exe" -e tests\test_logic.py
-# Tout se passe dans un dossier temporaire : aucun vrai dossier de sauvegarde n'est touché.
+# Everything happens in a temporary folder: no real backup folder is touched.
 
 import datetime
 import os
@@ -73,7 +73,7 @@ class TestNamesAndSorting(unittest.TestCase):
                          ['backup_08_2026', 'backup_03_2026', 'backup_11_2025', 'backup_02_2025'])
 
     def test_sort_across_two_years(self):
-        # par ordre alphabétique, backup_12_2025 passerait devant backup_01_2026 : ce serait faux
+        # alphabetically, backup_12_2025 would come before backup_01_2026: that would be wrong
         names = ['backup_12_2025', 'backup_01_2026', 'backup_11_2025', 'backup_02_2026']
         self.assertEqual(L.sort_newest_first(names),
                          ['backup_02_2026', 'backup_01_2026', 'backup_12_2025', 'backup_11_2025'])
@@ -87,7 +87,7 @@ class TestNamesAndSorting(unittest.TestCase):
         self.assertEqual(L.to_delete(names, 0, 'backup_01_2026'), [])
 
     def test_rotation_never_deletes_current_month(self):
-        # horloge fausse : le « mois courant » est le plus ancien, il reste quand même
+        # wrong clock: the "current month" is the oldest, it is kept anyway
         names = ['backup_01_2027', 'backup_02_2027', 'backup_12_2026']
         self.assertEqual(L.to_delete(names, 2, 'backup_12_2026'), [])
         self.assertEqual(L.to_delete(names, 1, 'backup_12_2026'), ['backup_01_2027'])
@@ -128,7 +128,7 @@ class TestBackUp(Base):
             self.back_up(keep=2, fill=broken)
         self.assertEqual(self.listing(), ['backup_09_2026', 'backup_10_2026', 'backup_11_2026', 'backup_12_2026'])
         with open(os.path.join(self.root, 'backup_12_2026', 'fichier.txt'), 'rb') as f:
-            self.assertEqual(f.read(), b'backup_12_2026')  # l'ancienne du mois est intacte
+            self.assertEqual(f.read(), b'backup_12_2026')  # the month's previous backup is intact
 
     def test_verification_failure_deletes_nothing(self):
         self.fake('backup_12_2026', 'backup_10_2026', 'backup_09_2026')
@@ -152,7 +152,7 @@ class TestBackUp(Base):
         self.fake('backup_12_2025', 'backup_01_2026', 'backup_11_2025', 'backup_08_2026')
         os.makedirs(os.path.join(self.root, 'backup-06-12'))
         os.makedirs(os.path.join(self.root, 'autre dossier'))
-        write(os.path.join(self.root, 'backup_01_2020'))  # un FICHIER, pas un dossier : ignoré
+        write(os.path.join(self.root, 'backup_01_2020'))  # a FILE, not a folder: ignored
         r = self.back_up(keep=2)
         self.assertEqual(r['deleted'], ['backup_01_2026', 'backup_12_2025', 'backup_11_2025'])
         self.assertEqual(self.listing(),
@@ -167,7 +167,7 @@ class TestBackUp(Base):
     def test_drive_not_mounted(self):
         with self.assertRaises(L.NotMounted):
             L.back_up(os.path.join(self.tmp, 'absent'), 'config', 0, self.filler(), lambda t, i: None)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'absent')))  # rien n'est créé
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'absent')))  # nothing is created
 
     def test_dry_run_writes_nothing(self):
         self.fake('backup_12_2026', 'backup_11_2026', 'backup_10_2026')
@@ -193,7 +193,7 @@ class TestBackUp(Base):
         self.assertEqual(self.listing(), ['backup_11_2026'])
 
     def test_repair_old_without_final(self):
-        # plantage entre les deux renommages : l'ancienne du mois est remise en place
+        # crash between the two renames: the month's previous backup is put back
         self.fake('.ancienne_backup_11_2026', '.en_cours_backup_11_2026')
         L.repair(self.root)
         self.assertEqual(self.listing(), ['backup_11_2026'])
@@ -209,7 +209,7 @@ class TestBackUp(Base):
         elsewhere = os.path.join(self.tmp, 'ailleurs')
         self.fake('backup_11_2026', root=elsewhere)
         with self.assertRaises(L.BackupError):
-            L.delete_backup(elsewhere, 'backup_11_2026')  # pas un dossier de sauvegarde du module
+            L.delete_backup(elsewhere, 'backup_11_2026')  # not one of the plugin's backup folders
         self.fake('photos')
         for name in ('photos', '..', 'backup_11_2026\\..', '.en_cours_photos'):
             with self.assertRaises(L.BackupError):
@@ -237,7 +237,7 @@ class TestSeveralDrives(Base):
         self.fake('backup_10_2026', 'backup_09_2026', 'backup_08_2026', root=r2)
         res = self.run_drives(d)
         self.assertEqual([r['status'] for r in res], ['ok', 'ok'])
-        self.assertEqual(len(self.listing()), 4)                       # Data garde tout
+        self.assertEqual(len(self.listing()), 4)                       # Data keeps everything
         self.assertEqual(self.listing(r2), ['backup_10_2026', 'backup_12_2026'])
         self.assertEqual(res[1]['deleted'], ['backup_09_2026', 'backup_08_2026'])
         level, title, lines = L.summary_text(res, 'config')
@@ -304,7 +304,7 @@ class TestCopyConfig(Base):
         src = os.path.join(self.tmp, 'calibre')
         write(os.path.join(src, 'gui.json'), b'{}' * 10)
         write(os.path.join(src, 'plugins', 'Count Pages.zip'), b'z' * 1000)
-        write(os.path.join(src, 'plugins', 'caches', 'garde.txt'), b'ok')   # pas au premier niveau : gardé
+        write(os.path.join(src, 'plugins', 'caches', 'garde.txt'), b'ok')   # not at top level: kept
         write(os.path.join(src, 'caches', 'gros.bin'), b'c' * 5000)
         write(os.path.join(src, 'Caches2', 'a.txt'), b'a')
         os.makedirs(os.path.join(src, 'vide'))
@@ -351,7 +351,7 @@ class TestCopyConfig(Base):
 
 
 class TestVerifyExport(Base):
-    '''Fabrique de vrais exports avec la classe Exporter de Calibre (petites parties).'''
+    '''Builds real exports with Calibre's Exporter class (small parts).'''
 
     def export(self, part_size=4096):
         try:
@@ -376,7 +376,7 @@ class TestVerifyExport(Base):
         self.assertGreater(v['file_count'], 3)
         self.assertEqual(v['index_file_count'], 13)
         self.assertEqual(v['bytes'], sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)))
-        # l'importeur de Calibre accepte aussi cet export
+        # Calibre's importer accepts this export too
         from calibre.utils.exim import Importer
         self.assertEqual(len(Importer(d).file_metadata), 13)
 
@@ -409,7 +409,7 @@ class TestVerifyExport(Base):
         with open(p, 'rb') as f:
             raw = f.read()
         with open(p, 'wb') as f:
-            f.write(raw[:1000] + raw[-L.TRAILER_SIZE:])   # données perdues, fin de partie intacte
+            f.write(raw[:1000] + raw[-L.TRAILER_SIZE:])   # data lost, part trailer intact
         with self.assertRaises(L.BackupError):
             L.verify_export(d)
 
@@ -429,16 +429,16 @@ class TestVerifyExport(Base):
         with open(p, 'r+b') as f:
             f.seek(100)
             f.write(b'\x00')
-        L.verify_export(d)                  # la vérification rapide ne lit pas tout
+        L.verify_export(d)                  # the quick check does not read everything
         with self.assertRaises(L.BackupError):
-            L.verify_export(d, deep=True)   # la relecture complète le voit
+            L.verify_export(d, deep=True)   # the deep check catches it
 
 
 class TestRestore(Base):
     def prepare(self):
         import json
-        self.cfg = os.path.join(self.tmp, 'calibre')               # configuration « actuelle »
-        self.backup = os.path.join(self.root, 'backup_11_2026')    # sauvegarde à restaurer
+        self.cfg = os.path.join(self.tmp, 'calibre')               # "current" configuration
+        self.backup = os.path.join(self.root, 'backup_11_2026')    # backup to restore
         zips = os.path.join(self.cfg, 'plugins')
         current = {'plugins': {'Sauvegarder': os.path.join(zips, 'Sauvegarder.zip'),
                                'Count Pages': os.path.join(zips, 'Count Pages.zip')},
@@ -501,18 +501,18 @@ class TestRestore(Base):
         self.assertEqual(self.read('gui.json'), b'{"ancien": 1, "barres": []}')
         self.assertEqual(self.read('plugins', 'Count Pages.zip'), b'CP ancien')
         self.assertEqual(self.read('plugins', 'FanFicFare.zip'), b'FFF')
-        # jamais remplacés : le module, ses réglages, global.py.json (non coché)
+        # never overwritten: the plugin, its settings, global.py.json (not selected)
         self.assertEqual(self.read('plugins', 'Sauvegarder.zip'), b'module actuel')
         self.assertEqual(self.read('plugins', 'Sauvegarder.json'), b'reglages actuels')
         self.assertEqual(self.read('global.py.json'), b'{"library_path": "ICI"}')
-        # customize.py.json : le module reste inscrit et activé, les chemins pointent ici
+        # customize.py.json: the plugin stays registered and enabled, paths point here
         c = json.loads(self.read('customize.py.json'))
         zips = os.path.join(self.cfg, 'plugins')
         self.assertEqual(c['plugins'], {'Sauvegarder': os.path.join(zips, 'Sauvegarder.zip'),
                                         'Count Pages': os.path.join(zips, 'Count Pages.zip'),
                                         'FanFicFare': os.path.join(zips, 'FanFicFare.zip')})
         self.assertEqual(c['disabled_plugins']['__value__'], [])
-        # la copie de sécurité contient l'état d'avant, sans caches
+        # the safety copy holds the previous state, without caches
         with open(os.path.join(self.safety, 'gui.json'), 'rb') as f:
             self.assertEqual(f.read(), b'{"actuel": 1}')
         self.assertFalse(os.path.exists(os.path.join(self.safety, 'caches')))
@@ -527,17 +527,17 @@ class TestRestore(Base):
     def test_error_midway_puts_everything_back(self):
         self.prepare()
         customize_before = self.read('customize.py.json')
-        # customize.py.json illisible dans la sauvegarde : l'erreur arrive après la copie de gui.json et d'une icône
+        # unreadable customize.py.json in the backup: the error happens after gui.json and an icon are copied
         write(os.path.join(self.backup, 'customize.py.json'), b'{ pas du json')
         with self.assertRaises(L.BackupError) as cm:
             L.restore_config(self.backup, self.cfg, ['gui.json', 'tb_icons\\pov.png', 'customize.py.json'], self.safety)
         self.assertIn('remise comme avant', str(cm.exception))
         self.assertEqual(self.read('gui.json'), b'{"actuel": 1}')
         self.assertEqual(self.read('customize.py.json'), customize_before)
-        self.assertFalse(os.path.exists(os.path.join(self.cfg, 'tb_icons', 'pov.png')))  # n'existait pas avant
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, 'tb_icons', 'pov.png')))  # did not exist before
 
 
-# calibre-debug -e exécute ce fichier sans que __name__ vaille forcément '__main__'
+# calibre-debug -e runs this file without __name__ necessarily being '__main__'
 suite = unittest.TestSuite(
     unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in list(globals().values())
     if isinstance(c, type) and issubclass(c, unittest.TestCase) and c is not Base)

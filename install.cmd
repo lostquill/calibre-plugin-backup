@@ -1,6 +1,6 @@
 @echo off
-rem Installe (ou met a jour) le module Sauvegarder dans Calibre a partir de ce dossier.
-rem A lancer par double-clic, Calibre ferme. Refabrique d'abord CalibreBackup.zip a partir des sources.
+rem Installs (or updates) the Sauvegarder plugin in Calibre from this folder.
+rem Double-click it while Calibre is closed. It first rebuilds CalibreBackup.zip from the sources.
 setlocal
 set "CAL=%ProgramFiles%\Calibre2"
 if not exist "%CAL%\calibre-debug.exe" (

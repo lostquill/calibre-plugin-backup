@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-# Module « Sauvegarder » : bouton de barre d'outils, menu, fenêtre de progression, résumé.
+# « Sauvegarder » plugin: toolbar button, menu, progress window, summary.
 
 import datetime
 import html
@@ -20,15 +20,15 @@ from qt.core import QDialog, QDialogButtonBox, QGridLayout, QLabel, QMenu, QProg
 from calibre_plugins.calibre_backup import calibre_export, logic
 from calibre_plugins.calibre_backup.config import configured_drives, prefs
 
-# Nom de l'action : Calibre s'en sert pour placer le bouton dans les barres d'outils, ne pas le changer.
+# Action name: Calibre uses it to place the button in toolbars, do not change it.
 NAME = 'Sauvegarder'
-# compte rendu laissé par restore_helper.py, affiché au démarrage suivant de Calibre
+# report left by restore_helper.py, shown at Calibre's next startup
 RESTORE_REPORT = os.path.join(config_dir, 'plugins', 'Sauvegarder_restore_report.json')
 
 
 class ProgressDialog(QDialog):
-    '''Fenêtre « travail en cours » : le travail tourne dans un fil à part,
-    l'interface reste vivante, le bouton Annuler demande l'arrêt.'''
+    '''"Work in progress" window: the job runs in a separate thread,
+    the interface stays responsive, the Cancel button requests a stop.'''
 
     sig_overall = pyqtSignal(object, object, object)
     sig_step = pyqtSignal(object)
@@ -88,8 +88,8 @@ class ProgressDialog(QDialog):
     def update_current(self, msg, i, total):
         msg = str(msg or '')
         if msg.endswith('.db'):
-            # copie d'une base de données de Calibre (full-text-search.db fait plus de 2 Go) :
-            # Calibre ne donne aucune progression pendant cette copie, et Annuler n'agit qu'après
+            # copy of a Calibre database (full-text-search.db is over 2 GB):
+            # Calibre reports no progress during this copy, and Cancel only takes effect afterwards
             self.current_bar.setRange(0, 0)
             msg = f'copie de {msg} (peut durer plusieurs minutes, sans progression affichée)'
         else:
@@ -99,7 +99,7 @@ class ProgressDialog(QDialog):
         self.current_msg.setText(self.current_msg.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, 470))
 
     def reject(self):
-        # Annuler (ou fermer la fenêtre) : on demande l'arrêt et on attend la fin propre du travail
+        # Cancel (or closing the window): request a stop and wait for the job to end cleanly
         if self.is_done:
             return QDialog.reject(self)
         self.abort.set()
@@ -127,8 +127,8 @@ class BackupAction(InterfaceAction):
     dont_add_to = frozenset(('context-menu', 'context-menu-device', 'context-menu-cover-browser'))
 
     def genesis(self):
-        self.dry_run = False   # jamais mémorisé : revient à « non » à chaque démarrage de Calibre
-        self.qaction.setIcon(get_icons('images/icon.png', NAME))  # noqa: F821 (fourni par Calibre)
+        self.dry_run = False   # never saved: back to off at every Calibre startup
+        self.qaction.setIcon(get_icons('images/icon.png', NAME))  # noqa: F821 (provided by Calibre)
         self.menu = QMenu(self.gui)
         self.qaction.setMenu(self.menu)
         self.menu.aboutToShow.connect(self.build_menu)
@@ -177,7 +177,7 @@ class BackupAction(InterfaceAction):
     def open_settings(self):
         self.interface_action_base_plugin.do_user_config(self.gui)
 
-    # ---------------------------------------------------------- restauration
+    # --------------------------------------------------------------- restore
 
     def initialization_complete(self):
         if os.path.exists(RESTORE_REPORT):
@@ -237,8 +237,8 @@ class BackupAction(InterfaceAction):
                 '<p>' + '<br>'.join(html.escape(x) for x in lines) + '</p><p>Source : ' + html.escape(folder) + '</p>'
                 '<p>Calibre va se fermer, restaurer ces fichiers, puis se rouvrir. Continuer ?</p>', det_msg=details):
             return
-        # le petit programme externe est extrait du module, puis lancé avec le Python de Calibre
-        # (pas dans le dossier temporaire de Calibre : il est effacé quand Calibre se ferme)
+        # the small external program is extracted from the plugin, then run with Calibre's Python
+        # (not in Calibre's temporary folder: it is wiped when Calibre closes)
         job_dir = tempfile.mkdtemp(prefix='sauvegarder_restore_',
                                    dir=os.environ.get('TEMP') or os.path.dirname(os.path.abspath(config_dir)))
         for name, content in get_resources(['restore_helper.py', 'logic.py']).items():  # noqa: F821
@@ -248,7 +248,7 @@ class BackupAction(InterfaceAction):
         timestamp = datetime.datetime.now().strftime('%Y-%m-%d_%Hh%Mm%S')
         job = {
             'pid': os.getpid(), 'source': folder, 'config_dir': config_dir, 'files': files,
-            # nom de dossier documenté dans le README : ne pas le changer
+            # folder name documented in the README: do not change it
             'safety_dir': os.path.join(os.path.dirname(os.path.abspath(config_dir)), 'calibre_avant_restauration_' + timestamp),
             'report': RESTORE_REPORT, 'calibre_exe': os.path.join(bin_dir, 'calibre.exe'),
         }
@@ -260,7 +260,7 @@ class BackupAction(InterfaceAction):
                          creationflags=subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP, close_fds=True)
         self.gui.quit(confirm_quit=False)
 
-    # --------------------------------------------------------------- travail
+    # ------------------------------------------------------------------ jobs
 
     def start(self, kind, drives, *args):
         dry_run = self.dry_run
@@ -328,7 +328,7 @@ class BackupAction(InterfaceAction):
         return logic.run_on_drives(drives, 'export', fill, verify, needed_bytes=needed,
                                    dry_run=dry_run, abort=abort, progress=p_overall, log=log.append)
 
-    # ---------------------------------------------------------------- résumé
+    # --------------------------------------------------------------- summary
 
     def show_summary(self, kind, dry_run, results, error, log):
         if results is None:
