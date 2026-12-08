@@ -10,6 +10,8 @@ This is a personal tool, shared as is: it was built for my own backup routine an
 
 My Calibre library lives in a OneDrive folder, so the books follow me from one computer to the next. The configuration does not: Calibre keeps it in `%APPDATA%\calibre`, outside the library. When I moved to a new computer, the library came back through OneDrive, but my plugins, their settings, my toolbars and my custom icons were gone.
 
+A word of honesty about that setup: Calibre's own documentation advises against keeping a library in a cloud-synced folder. A sync tool that copies `metadata.db` while Calibre is writing to it can upload a damaged copy, or bring one back to another computer. I keep the library in OneDrive anyway, knowingly, and limit the risk with a companion plugin, [Garde OneDrive](https://github.com/lostquill/calibre-plugin-onedrive-guard), which pauses OneDrive while Calibre is open. It is one more reason to have real backups: if a bad sync ever damages the library, OneDrive will not be the copy to restore from.
+
 Calibre's own "Export/import all calibre data" could bring them back, with three drawbacks:
 
 - The export is one large data set (several gigabytes for my library), so it is not something to run after every small settings change.
