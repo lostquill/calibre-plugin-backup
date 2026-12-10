@@ -5,8 +5,10 @@
 # Everything happens in a temporary folder: no real backup folder is touched.
 
 import datetime
+import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -16,7 +18,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import logic as L  # noqa: E402
 
-DEC_2026 = datetime.date(2026, 12, 6)
+NOW = datetime.datetime(2026, 12, 10, 17, 47, 47)
+BOTH = (L.SETTINGS, L.DATABASE)
 
 
 def write(path, content=b'x'):
@@ -25,17 +28,29 @@ def write(path, content=b'x'):
         f.write(content)
 
 
+def absent_drive():
+    '''A drive letter with nothing mounted on it, for "lecteur absent" cases.'''
+    for letter in 'QRSTUVWXYZJLMNOP':
+        if not os.path.exists(letter + ':\\'):
+            return letter + ':'
+    raise unittest.SkipTest('aucune lettre de lecteur libre')
+
+
+def at(minutes):
+    return NOW + datetime.timedelta(minutes=minutes)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='test_sauvegarder_')
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.base = os.path.join(self.tmp, 'disque', 'Sauvegardes')
         os.makedirs(self.base)
-        self.root = os.path.join(self.base, L.CONFIG_SUBDIR)
+        self.root = L.backup_root(self.base, L.CONFIG, BOTH)   # calibre_config\reglages+base
 
     def fake(self, *names, root=None):
         for n in names:
-            write(os.path.join(root or self.root, n, 'fichier.txt'), n.encode())
+            write(os.path.join(root or self.root, n, 'reglages', 'fichier.txt'), n.encode())
 
     def listing(self, root=None):
         return sorted(os.listdir(root or self.root))
@@ -43,179 +58,187 @@ class Base(unittest.TestCase):
     @staticmethod
     def filler(marker=b'nouveau'):
         def f(tmp):
-            write(os.path.join(tmp, 'fichier.txt'), marker)
+            write(os.path.join(tmp, 'reglages', 'fichier.txt'), marker)
             return {}
         return f
 
-    def back_up(self, keep=0, fill=None, verify=None, **kw):
-        kw.setdefault('date', DEC_2026)
-        return L.back_up(self.base, 'config', keep, fill or self.filler(),
-                         verify or (lambda tmp, info: None), **kw)
+    def back_up(self, keep=0, fill=None, verify=None, base=None, contents=BOTH, **kw):
+        kw.setdefault('now', NOW)
+        return L.back_up(base or self.base, L.CONFIG, keep, fill or self.filler(),
+                         verify or (lambda tmp, info: None), contents=contents, **kw)
 
 
-class TestNamesAndSorting(unittest.TestCase):
-    def test_name(self):
-        self.assertEqual(L.backup_name(datetime.date(2026, 12, 6)), 'backup_12_2026')
-        self.assertEqual(L.backup_name(datetime.date(2027, 1, 31)), 'backup_01_2027')
-        self.assertRegex(L.backup_name(), r'^backup_\d{2}_\d{4}$')
+class TestNames(unittest.TestCase):
+    def test_snapshot_name(self):
+        self.assertEqual(L.snapshot_name(NOW), '2026-12-10_174747')
+        self.assertEqual(L.snapshot_date('2026-12-10_174747'), NOW)
+        self.assertRegex(L.snapshot_name(), r'^\d{4}-\d{2}-\d{2}_\d{6}$')
 
     def test_strict_pattern(self):
-        for good in ('backup_02_2025', 'backup_12_2026'):
-            self.assertIsNotNone(L.sort_key(good), good)
-        for bad in ('backup_13_2026', 'backup_00_2026', 'backup_1_2026', 'backup_01_26',
-                    'backup-06-12', 'backup_01_2026 ', 'Backup_01_2026', 'backup_01_2026.old',
-                    'xbackup_01_2026', '.en_cours_backup_01_2026', 'backup_2026_01'):
-            self.assertIsNone(L.sort_key(bad), bad)
+        for bad in ('2026-13-10_174747', '2026-12-32_174747', '2026-12-10_246060', '2026-12-10 174747',
+                    '2026-12-10_174747 ', '.en_cours_2026-12-10_174747', 'backup_12_2026', '2026-12-10',
+                    '2026-12-10_174747_x', 'x2026-12-10_174747'):
+            self.assertIsNone(L.snapshot_date(bad), bad)
 
-    def test_sort_year_then_month(self):
-        names = ['backup_02_2025', 'backup_11_2025', 'backup_03_2026', 'backup_08_2026']
+    def test_sort_is_chronological(self):
+        names = ['2026-01-02_000000', '2025-12-31_235959', '2026-12-10_174747', '2026-12-10_090000', 'autre']
         self.assertEqual(L.sort_newest_first(names),
-                         ['backup_08_2026', 'backup_03_2026', 'backup_11_2025', 'backup_02_2025'])
+                         ['2026-12-10_174747', '2026-12-10_090000', '2026-01-02_000000', '2025-12-31_235959'])
 
-    def test_sort_across_two_years(self):
-        # alphabetically, backup_12_2025 would come before backup_01_2026: that would be wrong
-        names = ['backup_12_2025', 'backup_01_2026', 'backup_11_2025', 'backup_02_2026']
-        self.assertEqual(L.sort_newest_first(names),
-                         ['backup_02_2026', 'backup_01_2026', 'backup_12_2025', 'backup_11_2025'])
+    def test_rotation(self):
+        names = ['2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000', '2026-12-04_000000']
+        self.assertEqual(L.to_delete(names, 2, '2026-12-04_000000'), ['2026-12-02_000000', '2026-12-01_000000'])
+        self.assertEqual(L.to_delete(names, 0, '2026-12-04_000000'), [])
+        # wrong clock: the backup just made is the oldest, it is kept anyway
+        self.assertEqual(L.to_delete(names, 1, '2026-12-01_000000'), ['2026-12-03_000000', '2026-12-02_000000'])
 
-    def test_rotation_keep_two(self):
-        names = ['backup_12_2025', 'backup_01_2026', 'backup_11_2025', 'backup_02_2026']
-        self.assertEqual(L.to_delete(names, 2, 'backup_02_2026'), ['backup_12_2025', 'backup_11_2025'])
+    def test_contents(self):
+        self.assertEqual(L.normalize_contents(['base', 'reglages']), BOTH)
+        self.assertEqual(L.contents_title(['base']), 'base')
+        self.assertEqual(L.contents_title(BOTH), 'réglages + base')
+        with self.assertRaises(L.BackupError):
+            L.normalize_contents([])
+        b = os.path.join('X', 'S')
+        self.assertEqual(L.backup_root(b, L.CONFIG, BOTH), os.path.join(b, 'calibre_config', 'reglages+base'))
+        self.assertEqual(L.backup_root(b, L.CONFIG, ['base']), os.path.join(b, 'calibre_config', 'base'))
+        self.assertEqual(L.backup_root(b, L.CONFIG, ['reglages']), os.path.join(b, 'calibre_config', 'reglages'))
+        self.assertEqual(L.backup_root(b, L.COMPLETE), os.path.join(b, 'calibre_complete'))
 
-    def test_rotation_keep_all(self):
-        names = ['backup_12_2025', 'backup_01_2026', 'backup_11_2025']
-        self.assertEqual(L.to_delete(names, 0, 'backup_01_2026'), [])
-
-    def test_rotation_never_deletes_current_month(self):
-        # wrong clock: the "current month" is the oldest, it is kept anyway
-        names = ['backup_01_2027', 'backup_02_2027', 'backup_12_2026']
-        self.assertEqual(L.to_delete(names, 2, 'backup_12_2026'), [])
-        self.assertEqual(L.to_delete(names, 1, 'backup_12_2026'), ['backup_01_2027'])
-
-    def test_rotation_ignores_other_names(self):
-        names = ['backup_12_2026', 'backup-06-12', 'photos', 'backup_11_2026', 'backup_10_2026']
-        self.assertEqual(L.to_delete(names, 1, 'backup_12_2026'), ['backup_11_2026', 'backup_10_2026'])
+    def test_legacy_names(self):
+        self.assertEqual(L.legacy_date('backup_12_2026'), datetime.datetime(2026, 12, 1))
+        self.assertIsNone(L.legacy_date('backup_13_2026'))
 
     def test_formats(self):
         self.assertEqual(L.format_size(7 * 1024 * 1024), '7,0 Mo')
         self.assertEqual(L.format_duration(75), '1 min 15 s')
+        self.assertEqual(L.format_date(NOW), '10/12/2026 à 17:47')
 
 
 class TestBackUp(Base):
-    def test_creates_month_folder(self):
-        r = self.back_up()
-        self.assertEqual(self.listing(), ['backup_12_2026'])
-        self.assertFalse(r['replaced'])
-        self.assertEqual(r['folder'], os.path.join(self.root, 'backup_12_2026'))
+    def test_creates_dated_folder_with_description(self):
+        r = self.back_up(description={'library_path': 'C:\\Bib'})
+        self.assertEqual(self.listing(), ['2026-12-10_174747'])
+        self.assertEqual(r['folder'], os.path.join(self.root, '2026-12-10_174747'))
+        with open(os.path.join(r['folder'], L.DESCRIPTION), encoding='utf-8') as f:
+            d = json.load(f)
+        self.assertEqual(d['kind'], 'config')
+        self.assertEqual(d['contents'], ['reglages', 'base'])
+        self.assertEqual(d['created'], '2026-12-10T17:47:47')
+        self.assertEqual(d['library_path'], 'C:\\Bib')
+        self.assertEqual(d['format'], 2)
 
-    def test_replaces_current_month(self):
-        self.fake('backup_12_2026', 'backup_11_2026')
-        write(os.path.join(self.root, 'backup_12_2026', 'vieux_seulement.txt'))
-        r = self.back_up()
-        self.assertTrue(r['replaced'])
-        self.assertEqual(self.listing(), ['backup_11_2026', 'backup_12_2026'])
-        self.assertEqual(os.listdir(os.path.join(self.root, 'backup_12_2026')), ['fichier.txt'])
-        with open(os.path.join(self.root, 'backup_12_2026', 'fichier.txt'), 'rb') as f:
-            self.assertEqual(f.read(), b'nouveau')
+    def test_never_replaces_another_backup(self):
+        self.back_up(fill=self.filler(b'premiere'))
+        self.back_up(fill=self.filler(b'deuxieme'), now=at(1))
+        self.back_up(fill=self.filler(b'meme seconde'), now=at(1))   # same second: next free second
+        self.assertEqual(self.listing(), ['2026-12-10_174747', '2026-12-10_174847', '2026-12-10_174848'])
+        with open(os.path.join(self.root, '2026-12-10_174747', 'reglages', 'fichier.txt'), 'rb') as f:
+            self.assertEqual(f.read(), b'premiere')
+
+    def test_contents_go_to_their_own_folder(self):
+        self.back_up(contents=['base'])
+        self.back_up(contents=['reglages'])
+        self.back_up()
+        cfg = os.path.join(self.base, 'calibre_config')
+        self.assertEqual(sorted(os.listdir(cfg)), ['base', 'reglages', 'reglages+base'])
+        for sub in os.listdir(cfg):
+            self.assertEqual(os.listdir(os.path.join(cfg, sub)), ['2026-12-10_174747'])
+
+    def test_rotation_per_contents(self):
+        self.fake('2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000')
+        base_only = L.backup_root(self.base, L.CONFIG, ['base'])
+        self.fake('2026-11-01_000000', root=base_only)
+        os.makedirs(os.path.join(self.root, 'autre dossier'))
+        write(os.path.join(self.root, '2020-01-01_000000'))        # a FILE, not a folder: ignored
+        r = self.back_up(keep=2)
+        self.assertEqual(r['deleted'], ['2026-12-02_000000', '2026-12-01_000000'])
+        self.assertEqual(self.listing(), ['2020-01-01_000000', '2026-12-03_000000', '2026-12-10_174747', 'autre dossier'])
+        self.assertEqual(os.listdir(base_only), ['2026-11-01_000000'])   # another kind: untouched
 
     def test_write_failure_deletes_nothing(self):
-        self.fake('backup_12_2026', 'backup_11_2026', 'backup_10_2026', 'backup_09_2026')
+        self.fake('2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000')
 
         def broken(tmp):
             write(os.path.join(tmp, 'moitie.txt'))
             raise OSError(28, 'No space left on device')
         with self.assertRaises(OSError):
-            self.back_up(keep=2, fill=broken)
-        self.assertEqual(self.listing(), ['backup_09_2026', 'backup_10_2026', 'backup_11_2026', 'backup_12_2026'])
-        with open(os.path.join(self.root, 'backup_12_2026', 'fichier.txt'), 'rb') as f:
-            self.assertEqual(f.read(), b'backup_12_2026')  # the month's previous backup is intact
+            self.back_up(keep=1, fill=broken)
+        self.assertEqual(self.listing(), ['2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000'])
 
     def test_verification_failure_deletes_nothing(self):
-        self.fake('backup_12_2026', 'backup_10_2026', 'backup_09_2026')
+        self.fake('2026-12-01_000000', '2026-12-02_000000')
 
         def reject(tmp, info):
             raise L.BackupError('mauvaise')
         with self.assertRaises(L.BackupError):
             self.back_up(keep=1, verify=reject)
-        self.assertEqual(self.listing(), ['backup_09_2026', 'backup_10_2026', 'backup_12_2026'])
+        self.assertEqual(self.listing(), ['2026-12-01_000000', '2026-12-02_000000'])
 
     def test_cancel_deletes_nothing(self):
-        self.fake('backup_12_2026', 'backup_10_2026')
+        self.fake('2026-12-01_000000')
 
         def cancel(tmp):
             raise L.Cancelled()
         with self.assertRaises(L.Cancelled):
             self.back_up(keep=1, fill=cancel)
-        self.assertEqual(self.listing(), ['backup_10_2026', 'backup_12_2026'])
-
-    def test_rotation_after_success(self):
-        self.fake('backup_12_2025', 'backup_01_2026', 'backup_11_2025', 'backup_08_2026')
-        os.makedirs(os.path.join(self.root, 'backup-06-12'))
-        os.makedirs(os.path.join(self.root, 'autre dossier'))
-        write(os.path.join(self.root, 'backup_01_2020'))  # a FILE, not a folder: ignored
-        r = self.back_up(keep=2)
-        self.assertEqual(r['deleted'], ['backup_01_2026', 'backup_12_2025', 'backup_11_2025'])
-        self.assertEqual(self.listing(),
-                         ['autre dossier', 'backup-06-12', 'backup_01_2020', 'backup_08_2026', 'backup_12_2026'])
-
-    def test_keep_all(self):
-        self.fake('backup_12_2025', 'backup_01_2026', 'backup_11_2025')
-        r = self.back_up(keep=0)
-        self.assertEqual(r['deleted'], [])
-        self.assertEqual(len(self.listing()), 4)
-
-    def test_drive_not_mounted(self):
-        with self.assertRaises(L.NotMounted):
-            L.back_up(os.path.join(self.tmp, 'absent'), 'config', 0, self.filler(), lambda t, i: None)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'absent')))  # nothing is created
+        self.assertEqual(self.listing(), ['2026-12-01_000000'])
 
     def test_dry_run_writes_nothing(self):
-        self.fake('backup_12_2026', 'backup_11_2026', 'backup_10_2026')
+        self.fake('2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000')
         lines = []
 
         def forbidden(*a):
             raise AssertionError('la simulation ne doit rien écrire')
         r = self.back_up(keep=2, fill=forbidden, verify=forbidden, dry_run=True, log=lines.append)
-        self.assertEqual(r['deleted'], ['backup_10_2026'])
-        self.assertTrue(r['replaced'])
-        self.assertEqual(self.listing(), ['backup_10_2026', 'backup_11_2026', 'backup_12_2026'])
-        self.assertTrue(any('supprimerait' in x and 'backup_10_2026' in x for x in lines))
+        self.assertEqual(r['deleted'], ['2026-12-02_000000', '2026-12-01_000000'])
+        self.assertEqual(self.listing(), ['2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000'])
+        self.assertTrue(any('supprimerait' in x and '2026-12-01_000000' in x for x in lines))
 
     def test_dry_run_without_folder_creates_nothing(self):
         self.back_up(dry_run=True)
-        self.assertFalse(os.path.exists(self.root))
+        self.assertFalse(os.path.exists(os.path.join(self.base, 'calibre_config')))
 
     def test_not_enough_space(self):
-        self.fake('backup_11_2026')
         with self.assertRaises(L.BackupError) as cm:
-            self.back_up(keep=1, needed_bytes=10 ** 18)
+            self.back_up(needed_bytes=10 ** 18)
         self.assertIn('Pas assez de place', str(cm.exception))
-        self.assertEqual(self.listing(), ['backup_11_2026'])
+        self.assertEqual(self.listing(), [])
 
-    def test_repair_old_without_final(self):
-        # crash between the two renames: the month's previous backup is put back
-        self.fake('.ancienne_backup_11_2026', '.en_cours_backup_11_2026')
+    def test_repair_removes_interrupted_backup(self):
+        self.fake('.en_cours_2026-12-09_100000', '2026-12-01_000000', '.autre')
         L.repair(self.root)
-        self.assertEqual(self.listing(), ['backup_11_2026'])
-        with open(os.path.join(self.root, 'backup_11_2026', 'fichier.txt'), 'rb') as f:
-            self.assertEqual(f.read(), b'.ancienne_backup_11_2026')
-
-    def test_repair_old_with_final(self):
-        self.fake('.ancienne_backup_11_2026', 'backup_11_2026', '.en_cours_backup_12_2026', '.autre')
-        L.repair(self.root)
-        self.assertEqual(self.listing(), ['.autre', 'backup_11_2026'])
+        self.assertEqual(self.listing(), ['.autre', '2026-12-01_000000'])
 
     def test_guard_rejects_other_folders(self):
         elsewhere = os.path.join(self.tmp, 'ailleurs')
-        self.fake('backup_11_2026', root=elsewhere)
+        self.fake('2026-12-01_000000', root=elsewhere)
         with self.assertRaises(L.BackupError):
-            L.delete_backup(elsewhere, 'backup_11_2026')  # not one of the plugin's backup folders
-        self.fake('photos')
-        for name in ('photos', '..', 'backup_11_2026\\..', '.en_cours_photos'):
+            L.delete_backup(elsewhere, '2026-12-01_000000')     # not one of the plugin's folders
+        fake_config = os.path.join(self.tmp, 'calibre_config', 'photos')
+        self.fake('2026-12-01_000000', root=fake_config)
+        with self.assertRaises(L.BackupError):
+            L.delete_backup(fake_config, '2026-12-01_000000')   # calibre_config\photos: not a kind
+        self.fake('photos', 'backup_12_2026')
+        for name in ('photos', '..', '2026-12-01_000000\\..', '.en_cours_photos', 'backup_12_2026'):
             with self.assertRaises(L.BackupError):
                 L.delete_backup(self.root, name)
-        self.assertTrue(os.path.isdir(os.path.join(elsewhere, 'backup_11_2026')))
+        legacy = os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR)
+        self.fake('backup_12_2026', root=legacy)
+        with self.assertRaises(L.BackupError):
+            L.delete_backup(legacy, 'backup_12_2026')            # version 1.x backups: never touched
+        self.assertTrue(os.path.isdir(os.path.join(legacy, 'backup_12_2026')))
+        self.assertTrue(os.path.isdir(os.path.join(elsewhere, '2026-12-01_000000')))
         self.assertTrue(os.path.isdir(os.path.join(self.root, 'photos')))
+
+    def test_complete_backup_layout(self):
+        def fill(tmp):
+            write(os.path.join(tmp, L.CALIBRE_DATA_DIR, 'part-0001.calibre-data'))
+            return {}
+        r = L.back_up(self.base, L.COMPLETE, 0, fill, lambda t, i: None, now=NOW)
+        self.assertEqual(r['folder'], os.path.join(self.base, 'calibre_complete', '2026-12-10_174747'))
+        self.assertEqual(sorted(os.listdir(r['folder'])), [L.CALIBRE_DATA_DIR, L.DESCRIPTION])
+        # the folder given to Calibre's import holds nothing but the parts
+        self.assertEqual(os.listdir(os.path.join(r['folder'], L.CALIBRE_DATA_DIR)), ['part-0001.calibre-data'])
 
 
 class TestSeveralDrives(Base):
@@ -226,36 +249,35 @@ class TestSeveralDrives(Base):
                 {'name': 'Backup', 'folder': self.base2, 'keep': 2}]
 
     def run_drives(self, drives, fill=None, **kw):
-        kw.setdefault('date', DEC_2026)
-        return L.run_on_drives(drives, 'config', fill or (lambda tmp, d: self.filler()(tmp)),
-                               lambda tmp, info: None, **kw)
+        kw.setdefault('now', NOW)
+        return L.run_on_drives(drives, L.CONFIG, fill or (lambda tmp, d: self.filler()(tmp)),
+                               lambda tmp, info: None, contents=BOTH, **kw)
 
-    def test_two_drives_rotation_only_on_backup(self):
+    def test_two_drives_rotation_per_drive(self):
         d = self.drives()
-        r2 = os.path.join(self.base2, L.CONFIG_SUBDIR)
-        self.fake('backup_10_2026', 'backup_09_2026', 'backup_08_2026')
-        self.fake('backup_10_2026', 'backup_09_2026', 'backup_08_2026', root=r2)
+        r2 = L.backup_root(self.base2, L.CONFIG, BOTH)
+        self.fake('2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000')
+        self.fake('2026-12-01_000000', '2026-12-02_000000', '2026-12-03_000000', root=r2)
         res = self.run_drives(d)
         self.assertEqual([r['status'] for r in res], ['ok', 'ok'])
         self.assertEqual(len(self.listing()), 4)                       # Data keeps everything
-        self.assertEqual(self.listing(r2), ['backup_10_2026', 'backup_12_2026'])
-        self.assertEqual(res[1]['deleted'], ['backup_09_2026', 'backup_08_2026'])
-        level, title, lines = L.summary_text(res, 'config')
+        self.assertEqual(self.listing(r2), ['2026-12-03_000000', '2026-12-10_174747'])
+        level, title, lines = L.summary_text(res, L.CONFIG, BOTH)
         self.assertEqual(level, 'ok')
-        self.assertIn('Backup : supprimée : backup_09_2026', lines)
+        self.assertEqual(title, 'Sauvegarde de la configuration (réglages + base) : terminé')
+        self.assertIn('Backup : supprimée (rotation) : 2026-12-02_000000', lines)
 
     def test_one_drive_not_mounted_other_continues(self):
         d = self.drives()
-        d[1]['folder'] = os.path.join(self.tmp, 'K', 'Sauvegardes')
+        d[1]['folder'] = absent_drive() + '\\Kindle'   # K: unplugged
         res = self.run_drives(d)
         self.assertEqual([r['status'] for r in res], ['ok', 'not_mounted'])
-        level, title, lines = L.summary_text(res, 'config')
+        level, title, lines = L.summary_text(res, L.CONFIG, BOTH)
         self.assertEqual(level, 'warning')
         self.assertTrue(any(x.startswith('Backup : non monté') for x in lines))
 
     def test_error_on_one_drive_other_continues(self):
         d = self.drives()
-        self.fake('backup_11_2026', 'backup_10_2026')
 
         def fill(tmp, drive):
             if drive['name'] == 'Data':
@@ -264,7 +286,7 @@ class TestSeveralDrives(Base):
         res = self.run_drives(d, fill)
         self.assertEqual([r['status'] for r in res], ['error', 'ok'])
         self.assertIn('Disque plein', res[0]['message'])
-        self.assertEqual(self.listing(), ['backup_10_2026', 'backup_11_2026'])
+        self.assertEqual(self.listing(), [])
 
     def test_drive_removed_during_copy(self):
         d = self.drives()
@@ -287,19 +309,196 @@ class TestSeveralDrives(Base):
             raise L.Cancelled()
         res = self.run_drives(d, fill, abort=abort)
         self.assertEqual([r['status'] for r in res], ['cancelled', 'cancelled'])
-        self.assertEqual(self.listing(os.path.join(self.base2)), [])
-        level, title, lines = L.summary_text(res, 'config')
+        self.assertEqual(os.listdir(self.base2), [])
+        level, title, lines = L.summary_text(res, L.CONFIG, BOTH)
         self.assertEqual(level, 'warning')
         self.assertIn('annulé', title)
 
     def test_dry_run(self):
         res = self.run_drives(self.drives(), dry_run=True)
         self.assertEqual([r['status'] for r in res], ['dry_run', 'dry_run'])
-        self.assertIn('SIMULATION', L.summary_text(res, 'config', dry_run=True)[1])
-        self.assertEqual(self.listing(self.base), [])
+        self.assertIn('SIMULATION', L.summary_text(res, L.CONFIG, BOTH, dry_run=True)[1])
+        self.assertEqual(os.listdir(self.base), [])
 
 
-class TestCopyConfig(Base):
+class TestFolderStates(Base):
+    def test_three_states(self):
+        self.assertEqual(L.folder_state(self.base), L.FOUND)
+        missing = os.path.join(self.tmp, 'pas_encore', 'Kindle')
+        self.assertEqual(L.folder_state(missing), L.MISSING)
+        self.assertEqual(L.folder_state(absent_drive() + '\\Kindle'), L.NO_DRIVE)
+        self.assertEqual(L.folder_state(''), L.NOT_SET)
+        self.assertEqual(L.folder_state('   '), L.NOT_SET)
+        self.assertEqual(L.STATE_TEXT[L.MISSING], 'dossier absent, sera créé')
+        self.assertEqual(L.STATE_TEXT[L.NO_DRIVE], 'lecteur absent')
+
+    def test_drive_root(self):
+        self.assertEqual(L.drive_root('H:\\Kindle'), 'H:\\')
+        self.assertEqual(L.drive_root('\\\\serveur\\partage\\Kindle'), '\\\\serveur\\partage\\')
+
+    def test_missing_folder_not_created_without_permission(self):
+        missing = os.path.join(self.tmp, 'pas_encore', 'Kindle')
+        with self.assertRaises(L.FolderMissing):
+            self.back_up(base=missing)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'pas_encore')))
+
+    def test_missing_folder_created_when_allowed(self):
+        missing = os.path.join(self.tmp, 'pas_encore', 'Kindle')
+        r = self.back_up(base=missing, create_missing=True)
+        self.assertTrue(r['created_base'])
+        self.assertTrue(os.path.isdir(os.path.join(missing, 'calibre_config', 'reglages+base', '2026-12-10_174747')))
+
+    def test_missing_folder_dry_run_creates_nothing(self):
+        missing = os.path.join(self.tmp, 'pas_encore', 'Kindle')
+        lines = []
+        r = self.back_up(base=missing, create_missing=True, dry_run=True, log=lines.append)
+        self.assertTrue(r['created_base'])
+        self.assertFalse(os.path.exists(missing))
+        self.assertTrue(any('créerait le dossier de base' in x for x in lines))
+
+    def test_absent_drive_never_created(self):
+        base = absent_drive() + '\\Kindle'
+        with self.assertRaises(L.NotMounted) as cm:
+            self.back_up(base=base, create_missing=True)
+        self.assertNotIsInstance(cm.exception, L.FolderMissing)
+        with self.assertRaises(L.NotMounted):
+            L.create_base_folder(base)
+
+    def test_create_base_folder(self):
+        missing = os.path.join(self.tmp, 'a', 'b')
+        self.assertTrue(L.create_base_folder(missing))
+        self.assertTrue(os.path.isdir(missing))
+        self.assertFalse(L.create_base_folder(missing))   # already there
+
+    def test_run_on_drives_states_and_summary(self):
+        missing = os.path.join(self.tmp, 'pas_encore', 'Kindle')
+        drives = [{'name': 'H: Data', 'folder': absent_drive() + '\\Kindle', 'keep': 0},
+                  {'name': 'Local', 'folder': missing, 'keep': 0},
+                  {'name': 'Créé', 'folder': os.path.join(self.tmp, 'cree'), 'keep': 0, 'create': True}]
+        res = L.run_on_drives(drives, L.CONFIG, lambda tmp, d: self.filler()(tmp), lambda t, i: None,
+                              contents=['base'], now=NOW)
+        self.assertEqual([r['status'] for r in res], ['not_mounted', 'folder_missing', 'ok'])
+        level, title, lines = L.summary_text(res, L.CONFIG, ['base'])
+        self.assertEqual(level, 'warning')
+        self.assertEqual(title, 'Sauvegarde de la configuration (base) : terminé en partie')
+        self.assertTrue(any(x.startswith('H: Data : non monté') and 'lecteur absent' in x for x in lines))
+        self.assertTrue(any(x.startswith('Local : rien n\'a été fait') for x in lines))
+        self.assertTrue(any(x.startswith('Créé : dossier de base créé') for x in lines))
+
+
+class TestPlaces(Base):
+    def test_place_kind(self):
+        self.assertEqual(L.place_kind('C:\\Users\\moi\\Sauvegardes', 'C:'), L.LOCAL)
+        self.assertEqual(L.place_kind('c:\\x', 'C:\\'), L.LOCAL)
+        self.assertEqual(L.place_kind('H:\\Kindle', 'C:'), L.EXTERNAL)
+        self.assertEqual(L.place_kind('K:\\Kindle', 'C:'), L.EXTERNAL)
+        self.assertEqual(L.place_kind('\\\\serveur\\partage', 'C:'), L.EXTERNAL)
+        self.assertEqual(L.place_kind('D:\\Sauvegardes', 'D:'), L.LOCAL)
+
+    def test_startup_place(self):
+        present = self.base                                   # this computer's drive: plugged in
+        missing_on_present_drive = os.path.join(self.tmp, 'pas_encore')
+        absent = absent_drive() + '\\Kindle'
+        self.assertEqual(L.startup_place(present, 'C:\\Sauvegardes'), L.EXTERNAL)
+        self.assertEqual(L.startup_place(missing_on_present_drive, 'C:\\Sauvegardes'), L.EXTERNAL)
+        self.assertEqual(L.startup_place(absent, 'C:\\Sauvegardes'), L.LOCAL)
+        self.assertIsNone(L.startup_place(absent, ''))       # no local folder yet: leave as is
+        self.assertIsNone(L.startup_place('', ''))
+
+    def test_onedrive(self):
+        env = {'OneDrive': 'C:\\Users\\moi\\OneDrive', 'OneDriveConsumer': 'C:\\Users\\moi\\OneDrive\\',
+               'OneDriveCommercial': 'D:\\Travail\\OneDrive - Société'}
+        roots = L.onedrive_roots(env)
+        self.assertEqual(len(roots), 2)
+        for p in ('C:\\Users\\moi\\OneDrive', 'c:\\users\\MOI\\OneDrive\\Dossiers\\Kindle',
+                  'D:\\Travail\\OneDrive - Société\\x'):
+            self.assertTrue(L.in_onedrive(p, roots), p)
+        for p in ('C:\\Users\\moi\\Documents\\Sauvegardes Calibre', 'C:\\Users\\moi\\OneDrive2', 'H:\\Kindle', ''):
+            self.assertFalse(L.in_onedrive(p, roots), p)
+        self.assertEqual(L.onedrive_roots({}), [])
+
+    def test_backup_to_local_folder(self):
+        # the temporary folder is on this computer's drive: a local destination works like a drive
+        self.assertEqual(L.place_kind(self.base), L.LOCAL)
+        res = L.run_on_drives([{'name': 'Dossier local', 'folder': self.base, 'keep': 0}], L.CONFIG,
+                              lambda tmp, d: self.filler()(tmp), lambda t, i: None, contents=BOTH, now=NOW)
+        self.assertEqual(res[0]['status'], 'ok', res[0]['detail'])
+        self.assertEqual(self.listing(), ['2026-12-10_174747'])
+
+
+class TestFindBackups(Base):
+    def make(self):
+        '''Backups of every kind, new and version 1.x formats, in self.base.'''
+        cfg = os.path.join(self.base, 'calibre_config')
+        write(os.path.join(cfg, 'reglages+base', '2026-12-10_174747', 'reglages', 'gui.json'))
+        write(os.path.join(cfg, 'reglages+base', '2026-12-10_174747', 'base', 'metadata.db'))
+        write(os.path.join(cfg, 'reglages+base', '2026-12-10_174747', L.DESCRIPTION),
+              json.dumps({'library_path': 'C:\\Bib'}).encode())
+        write(os.path.join(cfg, 'base', '2026-12-11_080000', 'base', 'metadata.db'))
+        write(os.path.join(cfg, 'reglages', '2026-12-09_100000', 'reglages', 'gui.json'))
+        os.makedirs(os.path.join(cfg, 'reglages', '.en_cours_2026-12-12_000000', 'reglages'))  # unfinished: ignored
+        os.makedirs(os.path.join(cfg, 'base', '2026-12-08_000000'))                           # empty: ignored
+        write(os.path.join(self.base, 'calibre_complete', '2026-12-01_200000', 'calibre-data', 'part-0001.calibre-data'))
+        write(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_11_2026', 'gui.json'))
+        write(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_12_2026', 'gui.json'))
+        write(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_12_2026', 'library_database', 'metadata.db'))
+        write(os.path.join(self.base, L.LEGACY_EXPORT_SUBDIR, 'backup_10_2026', 'part-0001.calibre-data'))
+        write(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_09_2026', 'gui.json'))      # 1.2: exact time
+        write(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_09_2026', 'library_database', 'metadata.db'))
+        write(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_09_2026', 'library_database', 'library.json'),
+              json.dumps({'library_path': 'C:\\Bib', 'saved_at': '2026-09-15T21:05:00'}).encode())
+
+    def test_everything_from_base_folder(self):
+        self.make()
+        found = L.find_backups(self.base)
+        self.assertEqual([e['label'] for e in found], [
+            '11/12/2026 à 08:00 : base',
+            '10/12/2026 à 17:47 : réglages + base',
+            '09/12/2026 à 10:00 : réglages',
+            '01/12/2026 à 20:00 : sauvegarde complète',
+            'décembre 2026 : réglages + base (ancien format)',   # 1.x: dated the first of the month
+            'novembre 2026 : réglages (ancien format)',
+            'octobre 2026 : sauvegarde complète (ancien format)',
+            '15/09/2026 à 21:05 : réglages + base (ancien format)'])
+        self.assertEqual(found[-1]['library_path'], 'C:\\Bib')
+        both = found[1]
+        self.assertEqual(both['library_path'], 'C:\\Bib')
+        self.assertTrue(both['settings_dir'].endswith(os.path.join('2026-12-10_174747', 'reglages')))
+        self.assertTrue(both['db_path'].endswith(os.path.join('2026-12-10_174747', 'base', 'metadata.db')))
+        complete = found[3]
+        self.assertTrue(complete['calibre_data'].endswith(os.path.join('2026-12-01_200000', 'calibre-data')))
+        legacy = found[4]
+        self.assertEqual(legacy['settings_dir'], os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR, 'backup_12_2026'))
+
+    def test_from_any_level(self):
+        self.make()
+        cfg = os.path.join(self.base, 'calibre_config')
+        self.assertEqual(len(L.find_backups(cfg)), 3)
+        self.assertEqual(len(L.find_backups(os.path.join(cfg, 'base'))), 1)
+        one = os.path.join(cfg, 'reglages+base', '2026-12-10_174747')
+        self.assertEqual([e['path'] for e in L.find_backups(one)], [one])
+        self.assertEqual(len(L.find_backups(os.path.join(self.base, 'calibre_complete'))), 1)
+        self.assertEqual(len(L.find_backups(os.path.join(self.base, L.LEGACY_CONFIG_SUBDIR))), 3)
+        self.assertEqual(L.find_backups(self.tmp), [])
+        self.assertEqual(L.find_backups(os.path.join(self.tmp, 'absent')), [])
+
+    def test_available_by_need(self):
+        self.make()
+        places = [{'name': 'Dossier local', 'folder': self.base},
+                  {'name': 'Dossier choisi', 'folder': self.base + os.sep},          # same folder: counted once
+                  {'name': 'K: Backup', 'folder': absent_drive() + '\\Kindle'}]
+        db = L.available_backups(places, 'database')
+        self.assertEqual([e['label'] for e in db], ['11/12/2026 à 08:00 : base', '10/12/2026 à 17:47 : réglages + base',
+                                                     'décembre 2026 : réglages + base (ancien format)',
+                                                     '15/09/2026 à 21:05 : réglages + base (ancien format)'])
+        self.assertEqual({e['destination'] for e in db}, {'Dossier local'})
+        self.assertEqual(len(L.available_backups(places, 'settings')), 5)
+        self.assertEqual(len(L.available_backups(places, 'complete')), 2)
+
+
+class DbBase(Base):
+    '''Tools for configuration backups with a small library database.'''
+
     def source(self):
         src = os.path.join(self.tmp, 'calibre')
         write(os.path.join(src, 'gui.json'), b'{}' * 10)
@@ -310,17 +509,58 @@ class TestCopyConfig(Base):
         os.makedirs(os.path.join(src, 'vide'))
         return src
 
+    def make_db(self):
+        self.library = os.path.join(self.tmp, 'bibliotheque')
+        os.makedirs(self.library)
+        self.db_path = os.path.join(self.library, 'metadata.db')
+        con = sqlite3.connect(self.db_path)
+        con.execute('CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)')
+        con.executemany('INSERT INTO tags (name) VALUES (?)', [(f'tag {i}',) for i in range(500)])
+        con.commit()
+        con.close()
+
+    def sqlite_backup(self, dest):
+        src, out = sqlite3.connect(self.db_path), sqlite3.connect(dest)
+        try:
+            src.backup(out)
+        finally:
+            src.close(), out.close()
+
+    def tags(self, path):
+        con = sqlite3.connect(path)
+        try:
+            return con.execute('SELECT count(*) FROM tags').fetchone()[0]
+        finally:
+            con.close()
+
+    def run_config(self, contents, src=None, **kw):
+        src = src or self.source()
+
+        def fill(tmp, d):
+            info = {}
+            if L.SETTINGS in contents:
+                info['settings'] = L.copy_config(src, os.path.join(tmp, L.SETTINGS_DIR))
+            if L.DATABASE in contents:
+                info['database'] = L.copy_library_db(os.path.join(tmp, L.DATABASE_DIR), self.sqlite_backup)
+            return info
+        kw.setdefault('now', NOW)
+        return L.run_on_drives([{'name': 'Dossier local', 'folder': self.base, 'keep': 0}], L.CONFIG,
+                               fill, L.verify_config_backup, contents=contents,
+                               description={'library_path': getattr(self, 'library', '')}, **kw)
+
+
+
+class TestConfigBackup(DbBase):
+    '''Configuration backups as the plugin makes them: settings copy, database copy, or both.'''
+
     def test_copy_without_caches_and_verify(self):
         src, dest = self.source(), os.path.join(self.tmp, 'dest')
-        os.makedirs(dest)
         info = L.copy_config(src, dest)
         self.assertEqual(sorted(os.listdir(dest)), ['Caches2', 'gui.json', 'plugins', 'vide'])
-        v = L.verify_copy(dest, info)
-        self.assertEqual(v, {'file_count': 4, 'bytes': 20 + 1000 + 2 + 1})
+        self.assertEqual(L.verify_copy(dest, info), {'file_count': 4, 'bytes': 20 + 1000 + 2 + 1})
 
     def test_verification_detects_problems(self):
         src, dest = self.source(), os.path.join(self.tmp, 'dest')
-        os.makedirs(dest)
         info = L.copy_config(src, dest)
         write(os.path.join(dest, 'gui.json'), b'{}')
         with self.assertRaises(L.BackupError):
@@ -331,23 +571,141 @@ class TestCopyConfig(Base):
 
     def test_cancel(self):
         src, dest = self.source(), os.path.join(self.tmp, 'dest')
-        os.makedirs(dest)
         abort = threading.Event()
         abort.set()
         with self.assertRaises(L.Cancelled):
             L.copy_config(src, dest, abort=abort)
 
-    def test_end_to_end(self):
-        src = self.source()
-        self.fake('backup_12_2026')
-        res = L.run_on_drives(
-            [{'name': 'Data', 'folder': self.base, 'keep': 0}], 'config',
-            lambda tmp, d: L.copy_config(src, tmp), L.verify_copy, date=DEC_2026)
+    def test_settings_and_database(self):
+        self.make_db()
+        res = self.run_config(BOTH)
         self.assertEqual(res[0]['status'], 'ok', res[0]['detail'])
-        self.assertEqual(res[0]['file_count'], 4)
-        self.assertTrue(res[0]['replaced'])
-        self.assertEqual(sorted(os.listdir(os.path.join(self.root, 'backup_12_2026'))),
-                         ['Caches2', 'gui.json', 'plugins', 'vide'])
+        self.assertEqual(res[0]['file_count'], 5)
+        folder = res[0]['folder']
+        self.assertEqual(folder, os.path.join(self.base, 'calibre_config', 'reglages+base', '2026-12-10_174747'))
+        self.assertEqual(sorted(os.listdir(folder)), ['base', 'reglages', L.DESCRIPTION])
+        self.assertEqual(self.tags(os.path.join(folder, 'base', 'metadata.db')), 500)
+        e = L.find_backups(folder)[0]
+        self.assertEqual(e['library_path'], self.library)
+        # the database never goes back with the settings
+        plan = L.restore_plan(e['settings_dir'], [c for c, _ in L.CATEGORIES])
+        self.assertEqual(sorted(x.replace('\\', '/') for v in plan.values() for x in v),
+                         ['Caches2/a.txt', 'gui.json', 'plugins/Count Pages.zip', 'plugins/caches/garde.txt'])
+
+    def test_database_only(self):
+        self.make_db()
+        res = self.run_config(['base'])
+        self.assertEqual(res[0]['status'], 'ok', res[0]['detail'])
+        folder = res[0]['folder']
+        self.assertEqual(folder, os.path.join(self.base, 'calibre_config', 'base', '2026-12-10_174747'))
+        self.assertEqual(sorted(os.listdir(folder)), ['base', L.DESCRIPTION])
+        with open(os.path.join(folder, L.DESCRIPTION), encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['contents'], ['base'])
+
+    def test_settings_only(self):
+        res = self.run_config(['reglages'])
+        self.assertEqual(res[0]['status'], 'ok', res[0]['detail'])
+        self.assertEqual(sorted(os.listdir(res[0]['folder'])), ['reglages', L.DESCRIPTION])
+
+    def test_damaged_database_copy_refused(self):
+        self.make_db()
+
+        def broken(path):
+            with open(self.db_path, 'rb') as f:
+                raw = f.read()
+            with open(path, 'wb') as f:
+                f.write(raw[:len(raw) // 2])   # half a database
+        with self.assertRaises(L.BackupError):
+            L.copy_library_db(os.path.join(self.tmp, 'dest'), broken)
+        write(os.path.join(self.tmp, 'pas_une_base.db'), b'ceci n\'est pas une base SQLite' * 200)
+        with self.assertRaises(L.BackupError):
+            L.check_database(os.path.join(self.tmp, 'pas_une_base.db'))
+
+    def test_with_calibre_backup_database(self):
+        try:
+            from calibre.library import db as open_library
+        except ImportError:
+            self.skipTest('Calibre absent : lancer avec calibre-debug -e')
+        # Calibre wants a library path under 89 characters: Calibre's own temporary folder is too deep
+        library = tempfile.mkdtemp(prefix='sv_', dir=os.environ.get('TEMP') or None)
+        self.addCleanup(shutil.rmtree, library, True)
+        cache = open_library(library).new_api
+        dest = os.path.join(self.tmp, 'dest')
+
+        def backup(path):
+            with cache.write_lock:
+                cache.backend.backup_database(path)
+        try:
+            r = L.copy_library_db(dest, backup)
+        finally:
+            cache.close()
+        self.assertGreater(r['bytes'], 0)
+        self.assertEqual(os.listdir(dest), ['metadata.db'])
+
+
+class TestRestoreDatabase(DbBase):
+    def saved_copy(self):
+        '''A backup holding the 500-tag database; then the live library gets 10 more tags.'''
+        self.make_db()
+        res = self.run_config(['base'])
+        con = sqlite3.connect(self.db_path)
+        con.executemany('INSERT INTO tags (name) VALUES (?)', [(f'nouveau {i}',) for i in range(10)])
+        con.commit()
+        con.close()
+        self.safety = os.path.join(self.tmp, 'calibre_avant_restauration_x')
+        return L.find_backups(res[0]['folder'])[0]['db_path']
+
+    def test_restore_library_db(self):
+        source = self.saved_copy()
+        write(self.db_path + '-journal', b'vieux journal')
+        lines = []
+        L.restore_library_db(source, self.library, self.safety, lines.append)
+        keep = os.path.join(self.safety, L.DATABASE_DIR)
+        # the journal goes with the database it belongs to (checked first: opening it with SQLite consumes it)
+        self.assertFalse(os.path.exists(self.db_path + '-journal'))
+        self.assertTrue(os.path.exists(os.path.join(keep, 'metadata.db-journal')))
+        self.assertFalse(os.path.exists(self.db_path + '.restauration'))
+        self.assertEqual(self.tags(self.db_path), 500)                      # back to the backup
+        os.remove(os.path.join(keep, 'metadata.db-journal'))                # (fake journal: not a real one)
+        self.assertEqual(self.tags(os.path.join(keep, 'metadata.db')), 510)  # the current one is kept
+
+    def test_restore_after_config_in_same_safety_dir(self):
+        source = self.saved_copy()
+        os.makedirs(self.safety)                 # already created by restore_config
+        write(os.path.join(self.safety, 'gui.json'), b'{}')
+        L.restore_library_db(source, self.library, self.safety)
+        self.assertEqual(self.tags(self.db_path), 500)
+        self.assertTrue(os.path.exists(os.path.join(self.safety, 'gui.json')))
+
+    def test_damaged_backup_changes_nothing(self):
+        source = self.saved_copy()
+        with open(source, 'r+b') as f:
+            f.truncate(os.path.getsize(source) // 2)
+        with self.assertRaises(L.BackupError):
+            L.restore_library_db(source, self.library, self.safety)
+        self.assertEqual(self.tags(self.db_path), 510)
+        self.assertFalse(os.path.exists(self.safety))
+
+    def test_failure_midway_puts_current_back(self):
+        source = self.saved_copy()
+        real_replace = os.replace
+
+        def broken(src, dst):
+            raise PermissionError(13, 'fichier verrouillé')
+        L.os.replace = broken
+        try:
+            with self.assertRaises(L.BackupError) as cm:
+                L.restore_library_db(source, self.library, self.safety)
+        finally:
+            L.os.replace = real_replace
+        self.assertIn('remise comme avant', str(cm.exception))
+        self.assertEqual(self.tags(self.db_path), 510)
+        self.assertFalse(os.path.exists(self.db_path + '.restauration'))
+
+    def test_missing_library_folder(self):
+        source = self.saved_copy()
+        with self.assertRaises(L.BackupError):
+            L.restore_library_db(source, os.path.join(self.tmp, 'absente'), self.safety)
 
 
 class TestVerifyExport(Base):
@@ -438,7 +796,7 @@ class TestRestore(Base):
     def prepare(self):
         import json
         self.cfg = os.path.join(self.tmp, 'calibre')               # "current" configuration
-        self.backup = os.path.join(self.root, 'backup_11_2026')    # backup to restore
+        self.backup = os.path.join(self.root, '2026-11-01_120000', 'reglages')   # settings to restore
         zips = os.path.join(self.cfg, 'plugins')
         current = {'plugins': {'Sauvegarder': os.path.join(zips, 'Sauvegarder.zip'),
                                'Count Pages': os.path.join(zips, 'Count Pages.zip')},
@@ -483,14 +841,6 @@ class TestRestore(Base):
         self.assertEqual(everything, ['customize.py.json', 'gui.json', 'plugins/Count Pages.zip',
                                       'plugins/FanFicFare.zip', 'tb_icons/pov.png', 'tweaks.json'])
         self.assertEqual(L.restore_plan(self.backup, ['global']), {'global': ['global.py.json']})
-
-    def test_available_backups(self):
-        self.prepare()
-        self.fake('backup_12_2025', 'backup_01_2026')
-        available = L.available_config_backups([{'name': 'Data', 'folder': self.base},
-                                                {'name': 'Backup', 'folder': os.path.join(self.tmp, 'absent')}])
-        self.assertEqual([(a, b) for a, b, c in available],
-                         [('Data', 'backup_11_2026'), ('Data', 'backup_01_2026'), ('Data', 'backup_12_2025')])
 
     def test_restore(self):
         import json
@@ -540,7 +890,7 @@ class TestRestore(Base):
 # calibre-debug -e runs this file without __name__ necessarily being '__main__'
 suite = unittest.TestSuite(
     unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in list(globals().values())
-    if isinstance(c, type) and issubclass(c, unittest.TestCase) and c is not Base)
+    if isinstance(c, type) and issubclass(c, unittest.TestCase) and c not in (Base, DbBase))
 result = unittest.TextTestRunner(verbosity=1).run(suite)
 if not result.wasSuccessful():
     raise SystemExit(1)

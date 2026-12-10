@@ -2,13 +2,22 @@
 # Calibre plugin « Sauvegarder »: backup logic.
 #
 # This file depends on neither Calibre nor Qt: it can be tested on its own
-# (see tests/test_logic.py). Safety rules enforced here:
-#   - a backup is first written to a temporary folder ".en_cours_backup_MM_YYYY"
-#     on the target drive, verified, and only then moved into place;
-#   - nothing is deleted until the new backup has been verified;
-#   - only folders named exactly backup_MM_YYYY are ever touched, and
-#     only inside calibre_metadata_backups and calibre_config_backups;
-#   - the backup that was just created is never deleted.
+# (see tests/test_logic.py).
+#
+# Layout under a destination's base folder (format 2, version 2.0.0):
+#   calibre_config\reglages+base\YYYY-MM-DD_HHMMSS\   sauvegarde.json, reglages\…, base\metadata.db
+#   calibre_config\base\YYYY-MM-DD_HHMMSS\            sauvegarde.json, base\metadata.db
+#   calibre_config\reglages\YYYY-MM-DD_HHMMSS\        sauvegarde.json, reglages\…
+#   calibre_complete\YYYY-MM-DD_HHMMSS\               sauvegarde.json, calibre-data\part-NNNN.calibre-data
+# Older backups (version 1.x: calibre_config_backups\backup_MM_YYYY and
+# calibre_metadata_backups\backup_MM_YYYY) are read for restoring, never modified.
+#
+# Safety rules enforced here:
+#   - a backup is first written to a temporary folder ".en_cours_YYYY-MM-DD_HHMMSS"
+#     on the target drive, verified, and only then renamed into place;
+#   - a backup never replaces another one: each has its own folder, dated to the second;
+#   - only dated folders (YYYY-MM-DD_HHMMSS) inside the plugin's own folders are ever
+#     deleted, by rotation, after a verified success, and never the one just created.
 
 import datetime
 import errno
@@ -17,20 +26,40 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import struct
 import time
 import traceback
 
-EXPORT_SUBDIR = 'calibre_metadata_backups'
-CONFIG_SUBDIR = 'calibre_config_backups'
-SUBDIRS = {'export': EXPORT_SUBDIR, 'config': CONFIG_SUBDIR}
+# kinds of backup
+CONFIG, COMPLETE = 'config', 'complete'
+# contents of a configuration backup
+SETTINGS, DATABASE = 'reglages', 'base'
+CONTENT_ORDER = (SETTINGS, DATABASE)
+CONTENT_TITLES = {SETTINGS: 'réglages', DATABASE: 'base'}
 
-BACKUP_NAME_RE = re.compile(r'^backup_(\d{2})_(\d{4})$')
-# Prefixes written to the drives: do not change them, or repair() would no longer recognize
-# leftovers from a previous version.
+# folder names written to the drives: do not change them
+CONFIG_ROOT = 'calibre_config'
+COMPLETE_ROOT = 'calibre_complete'
+CONFIG_SUBDIRS = {(SETTINGS, DATABASE): 'reglages+base', (DATABASE,): 'base', (SETTINGS,): 'reglages'}
+DESCRIPTION = 'sauvegarde.json'
+SETTINGS_DIR = 'reglages'
+DATABASE_DIR = 'base'
+CALIBRE_DATA_DIR = 'calibre-data'
+LIBRARY_DB_NAME = 'metadata.db'
+FORMAT_VERSION = 2
+SNAPSHOT_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})$')
 IN_PROGRESS_PREFIX = '.en_cours_'
-OLD_PREFIX = '.ancienne_'
+
+# version 1.x layout, read only
+LEGACY_CONFIG_SUBDIR = 'calibre_config_backups'
+LEGACY_EXPORT_SUBDIR = 'calibre_metadata_backups'
+LEGACY_DB_SUBDIR = 'library_database'
+LEGACY_DB_INFO = 'library.json'
+LEGACY_NAME_RE = re.compile(r'^backup_(\d{2})_(\d{4})$')
+MONTHS = ('janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août',
+          'septembre', 'octobre', 'novembre', 'décembre')
 
 # Format of the part-NNNN.calibre-data files (same as calibre.utils.exim.Exporter)
 PART_NAME_RE = re.compile(r'^part-(\d{4,})\.calibre-data$')
@@ -49,36 +78,60 @@ class Cancelled(Exception):
 
 
 class NotMounted(BackupError):
-    '''The drive's base folder does not exist (drive not mounted).'''
+    '''The drive that holds the base folder is not there (drive not mounted).'''
+
+
+class FolderMissing(NotMounted):
+    '''The drive is there, but the base folder does not exist and was not to be created.'''
 
 
 # ------------------------------------------------------------ names and sorting
 
-def backup_name(date=None):
-    date = date or datetime.date.today()
-    return f'backup_{date.month:02d}_{date.year:04d}'
+def normalize_contents(contents):
+    '''Contents of a configuration backup in canonical order, e.g. ('reglages', 'base').'''
+    wanted = set(contents or ())
+    ans = tuple(c for c in CONTENT_ORDER if c in wanted)
+    if not ans:
+        raise BackupError('Choisissez au moins les réglages ou la base.')
+    return ans
 
 
-def sort_key(name):
-    '''(year, month) for a valid backup_MM_YYYY name, otherwise None.'''
-    m = BACKUP_NAME_RE.match(name)
+def contents_title(contents):
+    '''"réglages + base", "base" or "réglages".'''
+    return ' + '.join(CONTENT_TITLES[c] for c in normalize_contents(contents))
+
+
+def backup_root(base_dir, kind, contents=()):
+    '''Folder that holds the dated backups of one kind (and contents) under base_dir.'''
+    if kind == COMPLETE:
+        return os.path.join(base_dir, COMPLETE_ROOT)
+    return os.path.join(base_dir, CONFIG_ROOT, CONFIG_SUBDIRS[normalize_contents(contents)])
+
+
+def snapshot_name(now=None):
+    return (now or datetime.datetime.now()).strftime('%Y-%m-%d_%H%M%S')
+
+
+def snapshot_date(name):
+    '''datetime of a valid YYYY-MM-DD_HHMMSS name, otherwise None.'''
+    m = SNAPSHOT_RE.match(name)
     if not m:
         return None
-    month, year = int(m.group(1)), int(m.group(2))
-    if not 1 <= month <= 12:
+    try:
+        return datetime.datetime(*(int(x) for x in m.groups()))
+    except ValueError:
         return None
-    return year, month
 
 
 def sort_newest_first(names):
-    return sorted((n for n in names if sort_key(n)), key=sort_key, reverse=True)
+    return sorted((n for n in names if snapshot_date(n)), reverse=True)
 
 
-def list_backups(root):
-    '''backup_MM_YYYY folders in root, newest first.'''
+def list_snapshots(root):
+    '''YYYY-MM-DD_HHMMSS folders in root, newest first.'''
     try:
         names = [n for n in os.listdir(root) if os.path.isdir(os.path.join(root, n))]
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
     return sort_newest_first(names)
 
@@ -92,8 +145,107 @@ def to_delete(names, keep, current):
     return [n for n in ordered[keep:] if n != current]
 
 
+def legacy_date(name):
+    '''datetime (first of the month) of a version 1.x backup_MM_YYYY name, otherwise None.'''
+    m = LEGACY_NAME_RE.match(name)
+    if not m:
+        return None
+    month, year = int(m.group(1)), int(m.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return datetime.datetime(year, month, 1)
+
+
 def is_mounted(base_dir):
+    '''True if the base folder exists.'''
     return bool(base_dir) and os.path.isdir(base_dir)
+
+
+def drive_root(path):
+    '''Root of the drive that holds path: "H:\\" or "\\\\server\\share\\", '' if unknown.'''
+    drive = os.path.splitdrive(os.path.abspath(path))[0] if path else ''
+    return drive + os.sep if drive else ''
+
+
+# states of a destination's base folder
+FOUND, MISSING, NO_DRIVE, NOT_SET = 'found', 'missing', 'no_drive', 'not_set'
+STATE_TEXT = {
+    FOUND: 'dossier trouvé',
+    MISSING: 'dossier absent, sera créé',
+    NO_DRIVE: 'lecteur absent',
+    NOT_SET: 'aucun dossier choisi',
+}
+
+
+def folder_state(base_dir):
+    '''FOUND (folder exists), MISSING (drive there, folder not), NO_DRIVE or NOT_SET.'''
+    if not base_dir or not base_dir.strip():
+        return NOT_SET
+    if os.path.isdir(base_dir):
+        return FOUND
+    root = drive_root(base_dir)
+    if root and os.path.isdir(root):
+        return MISSING
+    return NO_DRIVE
+
+
+def create_base_folder(base_dir):
+    '''Creates a missing base folder, only if its drive is there.'''
+    state = folder_state(base_dir)
+    if state == FOUND:
+        return False
+    if state != MISSING:
+        raise NotMounted(f'Lecteur absent : {base_dir} (disque non monté ?)')
+    os.makedirs(base_dir, exist_ok=True)
+    return True
+
+
+LOCAL, EXTERNAL = 'local', 'external'
+
+
+def startup_place(external_folder, local_folder):
+    '''Place to use when Calibre starts: the external folder if its drive is plugged in,
+    otherwise the local folder if one was chosen; None to leave the setting as it is.'''
+    if folder_state(external_folder) in (FOUND, MISSING):
+        return EXTERNAL
+    if local_folder and local_folder.strip():
+        return LOCAL
+    return None
+
+
+def onedrive_roots(environ=None):
+    '''OneDrive folders of this Windows account (personal and work), from the environment.'''
+    environ = os.environ if environ is None else environ
+    roots = []
+    for key in ('OneDrive', 'OneDriveConsumer', 'OneDriveCommercial'):
+        v = (environ.get(key) or '').strip()
+        if v and os.path.normcase(os.path.normpath(v)) not in roots:
+            roots.append(os.path.normcase(os.path.normpath(v)))
+    return roots
+
+
+def in_onedrive(path, roots=None):
+    '''True if path is inside a OneDrive folder (synced to the cloud).'''
+    if not path or not path.strip():
+        return False
+    p = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    for root in onedrive_roots() if roots is None else roots:
+        root = os.path.normcase(os.path.normpath(root))
+        if p == root or p.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+ONEDRIVE_WARNING = ('Ce dossier est dans OneDrive : les sauvegardes y seraient synchronisées comme la '
+                    'bibliothèque. Si OneDrive abîme ou perd la bibliothèque, il peut en faire autant des '
+                    'sauvegardes. Choisissez plutôt un dossier hors de OneDrive (par exemple dans Documents).')
+
+
+def place_kind(path, system_drive=None):
+    '''LOCAL if path is on the Windows drive (usually C:), otherwise EXTERNAL.'''
+    system_drive = system_drive or os.environ.get('SystemDrive') or 'C:'
+    drive = os.path.splitdrive(os.path.abspath(path))[0] if path else ''
+    return LOCAL if drive and drive.rstrip('\\/').lower() == system_drive.rstrip('\\/').lower() else EXTERNAL
 
 
 # -------------------------------------------------------------------- display
@@ -137,18 +289,21 @@ def folder_size(path, exclude_top_level=()):
 
 # ------------------------------------------------------------ guarded deletion
 
+def _is_plugin_root(root):
+    root = os.path.normpath(root)
+    name, parent = os.path.basename(root), os.path.basename(os.path.dirname(root))
+    if name == COMPLETE_ROOT:
+        return True
+    return parent == CONFIG_ROOT and name in CONFIG_SUBDIRS.values()
+
+
 def _guard(root, name):
-    '''Refuses any deletion or rename outside the backup folders.'''
-    base = os.path.basename(os.path.normpath(root))
-    if base not in SUBDIRS.values():
+    '''Refuses any deletion or rename outside the plugin's dated backup folders.'''
+    if not _is_plugin_root(root):
         raise BackupError(f'Sécurité : « {root} » n\'est pas un dossier de sauvegarde du module.')
-    rest = name
-    for prefix in (IN_PROGRESS_PREFIX, OLD_PREFIX):
-        if name.startswith(prefix):
-            rest = name[len(prefix):]
-            break
-    if sort_key(rest) is None or os.path.basename(name) != name:
-        raise BackupError(f'Sécurité : « {name} » n\'est pas un nom de sauvegarde backup_MM_YYYY.')
+    rest = name[len(IN_PROGRESS_PREFIX):] if name.startswith(IN_PROGRESS_PREFIX) else name
+    if snapshot_date(rest) is None or os.path.basename(name) != name:
+        raise BackupError(f'Sécurité : « {name} » n\'est pas un nom de sauvegarde AAAA-MM-JJ_HHMMSS.')
 
 
 def _rmtree(path):
@@ -178,51 +333,61 @@ def _rename(root, old, new, attempts=5):
 
 
 def repair(root, log=lambda s: None):
-    '''Cleans up leftovers of an interrupted backup (power cut, crash).'''
+    '''Removes leftovers of an interrupted backup (power cut, crash).'''
     try:
         names = os.listdir(root)
     except FileNotFoundError:
         return
     for name in names:
-        if name.startswith(OLD_PREFIX) and sort_key(name[len(OLD_PREFIX):]):
-            final = name[len(OLD_PREFIX):]
-            if os.path.exists(os.path.join(root, final)):
-                delete_backup(root, name)
-                log(f'Reste d\'une ancienne opération supprimé : {name}')
-            else:
-                _rename(root, name, final)
-                log(f'Sauvegarde {final} remise en place après une opération interrompue.')
-    for name in names:
-        if name.startswith(IN_PROGRESS_PREFIX) and sort_key(name[len(IN_PROGRESS_PREFIX):]):
+        if name.startswith(IN_PROGRESS_PREFIX) and snapshot_date(name[len(IN_PROGRESS_PREFIX):]):
             delete_backup(root, name)
             log(f'Dossier temporaire incomplet supprimé : {name}')
 
 
 # ---------------------------------------------------------------- safe backup
 
-def back_up(base_dir, kind, keep, fill, verify, *, date=None,
-            dry_run=False, needed_bytes=0, log=lambda s: None):
-    '''Creates (or replaces) backup_MM_YYYY in base_dir/<subfolder for kind>.
+def back_up(base_dir, kind, keep, fill, verify, *, contents=(), description=None, now=None,
+            create_missing=False, dry_run=False, needed_bytes=0, log=lambda s: None):
+    '''Creates a new dated backup in base_dir/<folder for kind and contents>.
 
     fill(tmp)          writes the backup into the temporary folder, returns info;
     verify(tmp, info)  raises an exception if the backup is not good.
+    description        extra fields for sauvegarde.json (library path, versions…).
+    create_missing     creates base_dir if its drive is there but the folder is not.
     Returns a result dict. On failure, nothing is deleted.'''
-    if not is_mounted(base_dir):
-        raise NotMounted(f'Dossier introuvable : {base_dir} (disque non monté ?)')
-    root = os.path.join(base_dir, SUBDIRS[kind])
-    name = backup_name(date)
+    created = False
+    state = folder_state(base_dir)
+    if state == NO_DRIVE or state == NOT_SET:
+        raise NotMounted(f'Lecteur absent : {base_dir} (disque non monté ?)')
+    if kind == CONFIG:
+        contents = normalize_contents(contents)
+    if state == MISSING:
+        if not create_missing:
+            raise FolderMissing(f'Le dossier {base_dir} n\'existe pas (le lecteur est présent) ; il n\'a pas été créé.')
+        if dry_run:
+            log(f'[simulation] créerait le dossier de base : {base_dir}')
+        else:
+            os.makedirs(base_dir, exist_ok=True)
+            log(f'Dossier de base créé : {base_dir}')
+        created = True
+    root = backup_root(base_dir, kind, contents)
+    now = now or datetime.datetime.now()
+    name = snapshot_name(now)
+    for _ in range(60):   # two backups within the same second: take the next free second
+        if not os.path.exists(os.path.join(root, name)) and not os.path.exists(os.path.join(root, IN_PROGRESS_PREFIX + name)):
+            break
+        now += datetime.timedelta(seconds=1)
+        name = snapshot_name(now)
     final = os.path.join(root, name)
-    tmp_name, old_name = IN_PROGRESS_PREFIX + name, OLD_PREFIX + name
+    tmp_name = IN_PROGRESS_PREFIX + name
     tmp = os.path.join(root, tmp_name)
-    exists = os.path.isdir(final)
-    res = {'folder': final, 'name': name, 'replaced': exists, 'deleted': [],
-           'warnings': [], 'file_count': 0, 'bytes': 0}
+    res = {'folder': final, 'name': name, 'deleted': [], 'warnings': [], 'file_count': 0, 'bytes': 0,
+           'created_base': created}
 
     if dry_run:
         log(f'[simulation] écrirait d\'abord dans : {tmp}')
-        log(f'[simulation] puis {"remplacerait" if exists else "créerait"} : {final}')
-        future = set(list_backups(root)) | {name}
-        res['deleted'] = to_delete(future, keep, name)
+        log(f'[simulation] puis créerait : {final}')
+        res['deleted'] = to_delete(list_snapshots(root) + [name], keep, name)
         for n in res['deleted']:
             log(f'[simulation] supprimerait : {os.path.join(root, n)}')
         res['bytes'] = needed_bytes
@@ -243,43 +408,35 @@ def back_up(base_dir, kind, keep, fill, verify, *, date=None,
         info = fill(tmp)
         log('Vérification de la nouvelle sauvegarde…')
         check = verify(tmp, info) or {}
+        res.update(check)
+        if not res['bytes']:
+            res['file_count'], res['bytes'] = folder_size(tmp)
+        desc = dict(description or {})
+        desc.update({'format': FORMAT_VERSION, 'kind': kind, 'created': now.isoformat(timespec='seconds'),
+                     'file_count': res['file_count'], 'bytes': res['bytes']})
+        if kind == CONFIG:
+            desc['contents'] = list(contents)
+        with open(os.path.join(tmp, DESCRIPTION), 'w', encoding='utf-8') as f:
+            json.dump(desc, f, indent=1, ensure_ascii=False)
+        _rename(root, tmp_name, name)
     except BaseException:
         # failure or cancellation: remove the temporary folder, touch nothing else
         try:
-            delete_backup(root, tmp_name)
+            if os.path.exists(tmp):
+                delete_backup(root, tmp_name)
         except OSError:
             pass
         raise
-    res.update(check)
-
-    # swap in: the month's old backup is deleted only once the new one is in place
-    if exists:
-        _rename(root, name, old_name)
-    try:
-        _rename(root, tmp_name, name)
-    except BaseException:
-        if exists:
-            _rename(root, old_name, name)
-        raise
     log(f'Sauvegarde en place : {final}')
-    if exists:
-        try:
-            delete_backup(root, old_name)
-            log(f'Ancienne sauvegarde du mois remplacée : {name}')
-        except OSError as e:
-            res['warnings'].append(f'L\'ancienne version de {name} n\'a pas pu être retirée ({e}) ; '
-                                   f'elle le sera à la prochaine sauvegarde.')
 
-    # rotation: only after a success, never the current month's backup
-    for n in to_delete(list_backups(root), keep, name):
+    # rotation: only after a success, never the backup just created
+    for n in to_delete(list_snapshots(root), keep, name):
         try:
             delete_backup(root, n)
             res['deleted'].append(n)
             log(f'Rotation : supprimée {n}')
         except OSError as e:
             res['warnings'].append(f'{n} n\'a pas pu être supprimée ({e}).')
-    if not res['bytes']:
-        res['file_count'], res['bytes'] = folder_size(final)
     return res
 
 
@@ -293,37 +450,40 @@ def explain_error(e, base_dir):
     return f'{type(e).__name__} : {e}'
 
 
-def run_on_drives(drives, kind, fill, verify, *, needed_bytes=0, date=None,
+def run_on_drives(drives, kind, fill, verify, *, contents=(), description=None, needed_bytes=0, now=None,
                   dry_run=False, abort=None, progress=None, log=lambda s: None):
-    '''Runs the backup on each drive; an error on one does not stop the other.
-    drives: list of dicts {'name', 'folder', 'keep'}.
+    '''Runs the backup on each destination; an error on one does not stop the others.
+    drives: list of dicts {'name', 'folder', 'keep', 'create' (optional)}.
     fill(tmp, drive) and verify(tmp, info): see back_up().'''
     results = []
     cancelled = False
     for i, d in enumerate(drives):
         r = {'drive': d['name'], 'base': d['folder'], 'status': 'ok', 'message': '', 'detail': '',
              'deleted': [], 'warnings': [], 'bytes': 0, 'file_count': 0, 'duration': 0,
-             'replaced': False, 'folder': ''}
+             'folder': '', 'created_base': False}
         results.append(r)
         if cancelled or (abort is not None and abort.is_set()):
             cancelled = True
             r['status'], r['message'] = 'cancelled', 'Annulée avant de commencer.'
             continue
         if progress:
-            progress(f'Disque {d["name"]}', i, len(drives))
-        log(f'=== Disque {d["name"]} ({d["folder"]}) ===')
+            progress(f'Destination {d["name"]}', i, len(drives))
+        log(f'=== {d["name"]} ({d["folder"]}) ===')
         start = time.monotonic()
         try:
             r.update(back_up(d['folder'], kind, d.get('keep', 0),
-                             lambda tmp: fill(tmp, d), verify, date=date,
-                             dry_run=dry_run, needed_bytes=needed_bytes, log=log))
+                             lambda tmp: fill(tmp, d), verify, contents=contents, description=description,
+                             now=now, create_missing=bool(d.get('create')), dry_run=dry_run,
+                             needed_bytes=needed_bytes, log=log))
             if dry_run:
                 r['status'] = 'dry_run'
+        except FolderMissing as e:
+            r['status'], r['message'] = 'folder_missing', str(e)
         except NotMounted as e:
             r['status'], r['message'] = 'not_mounted', str(e)
         except Cancelled:
             cancelled = True
-            r['status'], r['message'] = 'cancelled', 'Annulée : rien n\'a été modifié sur ce disque.'
+            r['status'], r['message'] = 'cancelled', 'Annulée : rien n\'a été modifié dans cette destination.'
         except Exception as e:
             r['status'], r['message'] = 'error', explain_error(e, d['folder'])
             r['detail'] = traceback.format_exc()
@@ -336,36 +496,44 @@ def run_on_drives(drives, kind, fill, verify, *, needed_bytes=0, date=None,
     return results
 
 
-def summary_text(results, kind, dry_run=False):
+def kind_title(kind, contents=()):
+    if kind == COMPLETE:
+        return 'Sauvegarde complète'
+    return f'Sauvegarde de la configuration ({contents_title(contents)})'
+
+
+def summary_text(results, kind, contents=(), dry_run=False):
     '''(level, title, lines); level is 'ok', 'warning' or 'error'.'''
-    what = 'Export de toutes les données' if kind == 'export' else 'Export de la configuration'
+    what = kind_title(kind, contents)
     lines = []
     ok_count = 0
     for r in results:
         name = r['drive']
+        if r.get('created_base'):
+            verb = 'créerait' if r['status'] == 'dry_run' else 'créé'
+            lines.append(f'{name} : dossier de base {verb} : {r["base"]}')
         if r['status'] == 'ok':
             ok_count += 1
-            unit = 'partie(s)' if kind == 'export' else 'fichier(s)'
+            unit = 'fichier(s)' if kind == CONFIG else 'partie(s)'
             lines.append(f'{name} : sauvegarde réussie et vérifiée ({format_size(r["bytes"])}, '
                          f'{r["file_count"]} {unit}, {format_duration(r["duration"])}) dans {r["folder"]}')
-            if r['replaced']:
-                lines.append(f'{name} : la sauvegarde précédente du même mois a été remplacée.')
         elif r['status'] == 'dry_run':
-            lines.append(f'{name} : {"remplacerait" if r["replaced"] else "créerait"} {r["folder"]} '
-                         f'(environ {format_size(r["bytes"])}).')
+            lines.append(f'{name} : créerait {r["folder"]} (environ {format_size(r["bytes"])}).')
         elif r['status'] == 'not_mounted':
-            lines.append(f'{name} : non monté, rien n\'a été fait sur ce disque ({r["base"]} introuvable).')
+            lines.append(f'{name} : non monté, rien n\'a été fait ({r["base"]} : lecteur absent).')
+        elif r['status'] == 'folder_missing':
+            lines.append(f'{name} : rien n\'a été fait, le dossier {r["base"]} n\'existe pas et n\'a pas été créé.')
         elif r['status'] == 'cancelled':
             lines.append(f'{name} : {r["message"]}')
         else:
             lines.append(f'{name} : ÉCHEC. {r["message"]}')
         verb = 'supprimerait' if r['status'] == 'dry_run' else 'supprimée'
         for n in r['deleted']:
-            lines.append(f'{name} : {verb} : {n}')
+            lines.append(f'{name} : {verb} (rotation) : {n}')
         for w in r['warnings']:
             lines.append(f'{name} : attention : {w}')
     if dry_run:
-        return 'ok', f'SIMULATION ({what.lower()}) : rien n\'a été écrit ni supprimé', lines
+        return 'ok', f'SIMULATION ({what[0].lower() + what[1:]}) : rien n\'a été écrit ni supprimé', lines
     if ok_count == len(results):
         return 'ok', f'{what} : terminé', lines
     if ok_count:
@@ -607,16 +775,129 @@ def config_category(rel):
     return 'other'
 
 
-def available_config_backups(drives):
-    '''[(drive name, backup_MM_YYYY name, path)] on mounted drives, newest first.'''
+# --------------------------------------------------------- finding backups
+
+def read_description(folder):
+    try:
+        with open(os.path.join(folder, DESCRIPTION), encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def format_date(dt):
+    return dt.strftime('%d/%m/%Y à %H:%M')
+
+
+def _entry(path, date, label, settings_dir=None, db_path=None, calibre_data=None, info=None, legacy=False):
+    contents = tuple(c for c, p in ((SETTINGS, settings_dir), (DATABASE, db_path)) if p)
+    return {'path': path, 'date': date, 'label': label, 'legacy': legacy, 'info': info or {},
+            'kind': COMPLETE if calibre_data else CONFIG, 'contents': contents,
+            'settings_dir': settings_dir, 'db_path': db_path, 'calibre_data': calibre_data,
+            'library_path': (info or {}).get('library_path', '')}
+
+
+def _snapshot_entry(path):
+    '''Entry for a YYYY-MM-DD_HHMMSS folder, from what it holds; None if it holds nothing usable.'''
+    date = snapshot_date(os.path.basename(path))
+    settings = os.path.join(path, SETTINGS_DIR)
+    db = os.path.join(path, DATABASE_DIR, LIBRARY_DB_NAME)
+    data = os.path.join(path, CALIBRE_DATA_DIR)
+    settings = settings if os.path.isdir(settings) else None
+    db = db if os.path.isfile(db) else None
+    data = data if os.path.isdir(data) else None
+    if not (settings or db or data):
+        return None
+    if data:
+        what = 'sauvegarde complète'
+    else:
+        what = ' + '.join(CONTENT_TITLES[c] for c, p in ((SETTINGS, settings), (DATABASE, db)) if p)
+    return _entry(path, date, f'{format_date(date)} : {what}', settings, db, data, read_description(path))
+
+
+def _legacy_entry(path, export):
+    date = legacy_date(os.path.basename(path))
+    month = f'{MONTHS[date.month - 1]} {date.year}'
+    if export:
+        return _entry(path, date, f'{month} : sauvegarde complète (ancien format)', calibre_data=path, legacy=True)
+    db = os.path.join(path, LEGACY_DB_SUBDIR, LIBRARY_DB_NAME)
+    info = {}
+    if os.path.isfile(db):
+        try:
+            with open(os.path.join(path, LEGACY_DB_SUBDIR, LEGACY_DB_INFO), encoding='utf-8') as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            pass
+    else:
+        db = None
+    what = 'réglages + base' if db else 'réglages'
+    try:   # version 1.2 recorded the exact time of the database copy
+        saved = datetime.datetime.fromisoformat(info['saved_at'])
+        date, month = saved, format_date(saved)
+    except (KeyError, TypeError, ValueError):
+        pass
+    return _entry(path, date, f'{month} : {what} (ancien format)', settings_dir=path, db_path=db, info=info, legacy=True)
+
+
+def find_backups(path):
+    '''Every backup found from a folder: a destination's base folder, calibre_config, one of its
+    subfolders, calibre_complete, one dated backup, or the version 1.x folders. Newest first.'''
+    if not path or not os.path.isdir(path):
+        return []
+    path = os.path.normpath(path)
+    name = os.path.basename(path)
+    parent = os.path.basename(os.path.dirname(path))
     ans = []
-    for d in drives:
-        if not is_mounted(d['folder']):
-            continue
-        root = os.path.join(d['folder'], CONFIG_SUBDIR)
-        for name in list_backups(root):
-            ans.append((d['name'], name, os.path.join(root, name)))
-    ans.sort(key=lambda x: sort_key(x[1]), reverse=True)
+    if snapshot_date(name):
+        e = _snapshot_entry(path)
+        ans = [e] if e else []
+    elif legacy_date(name) and parent.lower() in (LEGACY_CONFIG_SUBDIR, LEGACY_EXPORT_SUBDIR):
+        ans = [_legacy_entry(path, parent.lower() == LEGACY_EXPORT_SUBDIR)]
+    elif name == CONFIG_ROOT:
+        for sub in CONFIG_SUBDIRS.values():
+            ans += find_backups(os.path.join(path, sub))
+    elif (name in CONFIG_SUBDIRS.values() and parent == CONFIG_ROOT) or name == COMPLETE_ROOT:
+        for n in list_snapshots(path):
+            e = _snapshot_entry(os.path.join(path, n))
+            if e:
+                ans.append(e)
+    elif name.lower() in (LEGACY_CONFIG_SUBDIR, LEGACY_EXPORT_SUBDIR):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            names = []
+        for n in names:
+            if legacy_date(n) and os.path.isdir(os.path.join(path, n)):
+                ans.append(_legacy_entry(os.path.join(path, n), name.lower() == LEGACY_EXPORT_SUBDIR))
+    else:
+        for sub in (CONFIG_ROOT, COMPLETE_ROOT, LEGACY_CONFIG_SUBDIR, LEGACY_EXPORT_SUBDIR):
+            if os.path.isdir(os.path.join(path, sub)):
+                ans += find_backups(os.path.join(path, sub))
+    ans.sort(key=lambda e: e['date'], reverse=True)
+    return ans
+
+
+WANTS = {
+    'settings': lambda e: bool(e['settings_dir']),
+    'database': lambda e: bool(e['db_path']),
+    'complete': lambda e: bool(e['calibre_data']),
+}
+
+
+def available_backups(places, want):
+    '''Backups holding `want` ('settings', 'database' or 'complete') in the given places
+    [{'name', 'folder'}], newest first; each entry gets 'destination'. A folder found twice counts once.'''
+    ans, seen = [], set()
+    for p in places:
+        for e in find_backups(p['folder']):
+            key = os.path.normcase(os.path.abspath(e['path']))
+            if key in seen or not WANTS[want](e):
+                continue
+            seen.add(key)
+            e['destination'] = p['name']
+            ans.append(e)
+    ans.sort(key=lambda e: e['date'], reverse=True)
     return ans
 
 
@@ -624,7 +905,7 @@ def restore_plan(backup_dir, categories):
     '''Files (relative paths) that would be copied back, per selected category.'''
     if not os.path.isdir(backup_dir):
         raise BackupError(f'Sauvegarde introuvable : {backup_dir}')
-    _, files = list_files(backup_dir)
+    _, files = list_files(backup_dir, exclude=('caches', LEGACY_DB_SUBDIR))
     plan = {c: [] for c in categories}
     for rel in files:
         if rel.replace('\\', '/').lower() in PROTECTED:
@@ -706,3 +987,96 @@ def restore_config(backup_dir, config_dir, files, safety_dir, log=lambda s: None
                           f'La configuration a été remise comme avant.') from e
     log(f'{len(files)} fichier(s) restauré(s) depuis {backup_dir}')
     return {'file_count': len(files), 'safety_dir': safety_dir}
+
+
+# --------------------------------------------------------- library database
+
+def check_database(path):
+    '''Raises BackupError unless SQLite's integrity check of the file says "ok".'''
+    try:
+        con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        try:
+            rows = con.execute('PRAGMA integrity_check').fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise BackupError(f'Copie de la base de la bibliothèque illisible ({e}).')
+    if rows != [('ok',)]:
+        raise BackupError('Copie de la base de la bibliothèque abîmée : '
+                          + '; '.join(str(r[0]) for r in rows[:3]))
+
+
+def copy_library_db(dest_dir, backup_func):
+    '''Writes dest_dir/metadata.db with backup_func(path) (Calibre's db.backend.backup_database,
+    safe while Calibre writes) and checks it. Returns {'expected': {name: size}, 'bytes'}.'''
+    os.makedirs(dest_dir, exist_ok=True)
+    db_path = os.path.join(dest_dir, LIBRARY_DB_NAME)
+    backup_func(db_path)
+    check_database(db_path)
+    size = os.path.getsize(db_path)
+    return {'expected': {LIBRARY_DB_NAME: size}, 'bytes': size}
+
+
+def verify_config_backup(tmp, info):
+    '''Checks a configuration backup written by fill(): settings copy and database copy.'''
+    count = total = 0
+    if 'settings' in info:
+        v = verify_copy(os.path.join(tmp, SETTINGS_DIR), info['settings'])
+        count, total = count + v['file_count'], total + v['bytes']
+    if 'database' in info:
+        db = os.path.join(tmp, DATABASE_DIR, LIBRARY_DB_NAME)
+        if not os.path.isfile(db) or os.path.getsize(db) != info['database']['bytes']:
+            raise BackupError('Vérification échouée : la copie de la base de la bibliothèque est incomplète.')
+        check_database(db)
+        count, total = count + 1, total + info['database']['bytes']
+    if not count:
+        raise BackupError('Vérification échouée : rien n\'a été copié.')
+    return {'file_count': count, 'bytes': total}
+
+
+# SQLite side files: a leftover journal next to an older database would damage it
+DB_SIDE_FILES = ('-journal', '-wal', '-shm')
+
+
+def restore_library_db(source_db, library_path, safety_dir, log=lambda s: None):
+    '''Puts a backed-up metadata.db back into library_path (Calibre must be CLOSED).
+    1. checks the backup copy with SQLite;
+    2. moves the current metadata.db (and any journal) into safety_dir/library_database;
+    3. copies the backup in, checks it; on error, the current database is put back.'''
+    check_database(source_db)
+    target = os.path.join(library_path, LIBRARY_DB_NAME)
+    if not os.path.isdir(library_path):
+        raise BackupError(f'Dossier de la bibliothèque introuvable : {library_path}. Rien n\'a été modifié.')
+    keep_dir = os.path.join(safety_dir, DATABASE_DIR)
+    os.makedirs(keep_dir, exist_ok=True)
+    kept = []
+    if os.path.exists(target):
+        shutil.copy2(target, os.path.join(keep_dir, LIBRARY_DB_NAME))
+        if os.path.getsize(os.path.join(keep_dir, LIBRARY_DB_NAME)) != os.path.getsize(target):
+            raise BackupError('La copie de sécurité de la base actuelle est incomplète. Rien n\'a été modifié.')
+        kept.append(LIBRARY_DB_NAME)
+    for suffix in DB_SIDE_FILES:
+        side = target + suffix
+        if os.path.exists(side):
+            shutil.move(side, os.path.join(keep_dir, LIBRARY_DB_NAME + suffix))
+            kept.append(LIBRARY_DB_NAME + suffix)
+    log(f'Copie de sécurité de la base actuelle : {keep_dir}')
+
+    tmp = target + '.restauration'
+    try:
+        shutil.copy2(source_db, tmp)
+        check_database(tmp)
+        os.replace(tmp, target)
+    except BaseException as e:
+        log(f'Erreur pendant la restauration de la base ({e}) : remise en état…')
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            for name in kept:
+                shutil.copy2(os.path.join(keep_dir, name), os.path.join(library_path, name))
+        except OSError as e2:
+            log(f'  la base actuelle n\'a pas pu être remise ({e2}) ; elle est dans {keep_dir}')
+        raise BackupError(f'La restauration de la base a échoué ({explain_error(e, library_path)}). '
+                          f'La base a été remise comme avant.') from e
+    log(f'Base de la bibliothèque remise depuis {source_db}')
+    return {'safety_dir': safety_dir}

@@ -48,10 +48,26 @@ def main():
             raise logic.BackupError('Calibre ne s\'est pas fermé : rien n\'a été modifié. '
                                     'Fermez les tâches en cours puis recommencez.')
         time.sleep(1.5)
-        r = logic.restore_config(job['source'], job['config_dir'], job['files'],
-                                 job['safety_dir'], log)
-        report.update(ok=True, file_count=r['file_count'], safety_dir=r['safety_dir'],
-                      message=f'{r["file_count"]} fichier(s) restauré(s).')
+        db = job.get('library_db')
+        if db:
+            logic.check_database(db['source'])   # before touching anything
+        messages = []
+        report['safety_dir'] = job['safety_dir']
+        if job['files']:
+            r = logic.restore_config(job['source'], job['config_dir'], job['files'],
+                                     job['safety_dir'], log)
+            messages.append(f'{r["file_count"]} fichier(s) de configuration restauré(s).')
+            report['file_count'] = r['file_count']
+        if db:
+            try:
+                logic.restore_library_db(db['source'], db['library_path'], job['safety_dir'], log)
+            except logic.BackupError as e:
+                if messages:
+                    raise logic.BackupError(messages[0] + ' Mais ' + str(e)[0].lower() + str(e)[1:]) from e
+                raise
+            messages.append('Base de la bibliothèque remise (tags, séries, catégories… de la sauvegarde).')
+            report['library_db'] = True
+        report.update(ok=True, message=' '.join(messages))
     except Exception as e:
         report['message'] = str(e) if isinstance(e, logic.BackupError) else f'{type(e).__name__} : {e}'
         report['detail'] = traceback.format_exc()
